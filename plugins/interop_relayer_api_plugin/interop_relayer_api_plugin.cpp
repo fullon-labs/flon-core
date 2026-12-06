@@ -1,3 +1,4 @@
+#include "preferred_account.hpp"
 #include "pending_submissions.hpp"
 #include <eosio/chain_plugin/chain_plugin.hpp>
 #include <eosio/chain/account_object.hpp>
@@ -53,6 +54,7 @@ struct route {
 };
 
 const std::vector<route> default_routes = {
+   {"armonia"_n, "secp"_n, "antelope_k1_message", {"bindarm"_n, "address", "signature", {"l2_pubkey"}}, operation_route{"pusharm"_n, "address", "signature", {}}},
    {"eth"_n, "secp"_n, "eth_personal", {"bindeth"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pusheth"_n, "address", "signature", {"msg_header"}}},
    {"bsc"_n, "secp"_n, "eth_personal", {"bindbsc"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pushbsc"_n, "address", "signature", {"msg_header"}}},
    {"arb"_n, "secp"_n, "eth_personal", {"bindarb"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pusharb"_n, "address", "signature", {"msg_header"}}},
@@ -664,7 +666,12 @@ private:
       return node->chain().db().find<account_object, by_name>(account) != nullptr;
    }
 
-   chain::name assign_account(const proxy_config& cfg, const std::string& address, uint32_t expires) const {
+   chain::name assign_account(const proxy_config& cfg, const std::string& address, uint32_t expires, const std::string& preferred = "") const {
+      // Only freely creatable top-level names are eligible. Premium names and
+      // names belonging to another namespace fall back without an auction.
+      const auto desired = eosio::interop::available_preferred_account(preferred,
+         [&](const std::string& value) { return account_exists(chain::name(value)); });
+      if (desired) return chain::name(*desired);
       constexpr char alphabet[] = "12345abcdefghijklmnopqrstuvwxyz";
       for (uint8_t attempt = 0; attempt < 8; ++attempt) {
          const auto seed = fc::raw::pack(std::make_tuple(cfg.chain_id, proxy, address, expires, attempt));
@@ -717,7 +724,11 @@ private:
       validate_binding(r, existing);
       validate_binding_readiness(api, deadline, cfg, r);
       const uint32_t expires = fc::time_point_sec(fc::time_point::now()).sec_since_epoch() + signing_lifetime;
-      const auto account = r.bind ? assign_account(cfg, r.address, expires) : existing->account;
+      const auto preferred = r.bind && r.selected.source == "armonia"_n && request.contains("preferred_account")
+         ? parse_input([&] { return request["preferred_account"].get_string(); }) : std::string{};
+      EOS_ASSERT(preferred.size() <= 12 && preferred.find_first_not_of(".12345abcdefghijklmnopqrstuvwxyz") == std::string::npos,
+                 invalid_http_request, "Invalid preferred account name");
+      const auto account = r.bind ? assign_account(cfg, r.address, expires, preferred) : existing->account;
       const auto id = r.bind ? digest_type{} : existing->id;
       const auto nonce = r.bind ? uint64_t{0} : existing->nonce;
       const auto txns = r.bind ? std::vector<interop_action>{} : actions_from(request, deadline, &api);
@@ -726,6 +737,7 @@ private:
                                                        account, r.address, expires, id, nonce, txns));
       fc::mutable_variant_object args;
       args("operation", operation)("source", r.selected.source)("address", r.address)("account", account)("expires_at", expires);
+      if (r.bind && !preferred.empty()) args("preferred_account", preferred);
       if (!r.bind)
          args("binding_id", id)("nonce", std::to_string(nonce))("txns", txns);
       return fc::variant(fc::mutable_variant_object()
@@ -761,7 +773,11 @@ private:
       args("miner", permission.actor)(operation.address_field, r.address)
           ("expires_at", expires)(operation.signature_field, parse_input([&] { return std::string(request["signature"].get_string()); }));
       if (r.bind) {
-         if (account != assign_account(cfg, r.address, static_cast<uint32_t>(expires)))
+         const auto preferred = r.selected.source == "armonia"_n && request.contains("preferred_account")
+            ? parse_input([&] { return request["preferred_account"].get_string(); }) : std::string{};
+         EOS_ASSERT(preferred.size() <= 12 && preferred.find_first_not_of(".12345abcdefghijklmnopqrstuvwxyz") == std::string::npos,
+                    invalid_http_request, "Invalid preferred account name");
+         if (account != assign_account(cfg, r.address, static_cast<uint32_t>(expires), preferred))
             throw request_error{409, "assigned_account_changed", "Assigned account changed or is unavailable; prepare again"};
          args("account", account);
       } else {
