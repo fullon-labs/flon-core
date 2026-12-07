@@ -59,7 +59,8 @@ const std::vector<route> default_routes = {
    {"bsc"_n, "secp"_n, "eth_personal", {"bindbsc"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pushbsc"_n, "address", "signature", {"msg_header"}}},
    {"arb"_n, "secp"_n, "eth_personal", {"bindarb"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pusharb"_n, "address", "signature", {"msg_header"}}},
    {"tron"_n, "secp"_n, "tron_signed_message", {"bindtron"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pushtron"_n, "address", "signature", {"msg_header"}}},
-   {"btc"_n, "secp"_n, "bitcoin_signed_message", {"bindbtc"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, std::nullopt},
+   {"btc"_n, "secp"_n, "bitcoin_signed_message", {"bindbtc"_n, "l1_address", "signature", {"msg_header","l1_pubkey","l2_pubkey"}}, operation_route{"pushbtc"_n, "address", "signature", {"msg_header"}}},
+   {"spark"_n, "secp"_n, "spark_identity_message", {"bindspark"_n, "address", "signature", {"l2_pubkey"}}, operation_route{"pushspark"_n, "address", "signature", {}}},
    {"solana"_n, "ed"_n, "solana_sign_message", {"bindsol"_n, "address", "signature", {}}, operation_route{"pushsol"_n, "address", "signature", {}}},
    {"ton"_n, "ed"_n, "ton_proof", {"bindton"_n, "l1_address", "l1_signature", {"msg_header1","msg_header2","l1_pubkey","l1_chain_id","l1_version","l1_revision","l1_bounce","l1_testnet"}}, std::nullopt},
    {"statter"_n, "rsa"_n, "statter_rsa_md5", {"bindstatter"_n, "l1_address", "l1_signature", {"l1_pubkey"}}, operation_route{"pushstatter"_n, "l1_address", "l1_signature", {}}}
