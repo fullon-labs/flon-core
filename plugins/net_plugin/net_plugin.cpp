@@ -438,6 +438,7 @@ namespace eosio {
                 uint32_t maximum_client_count);
 
       uint32_t get_max_client_count() const { return max_client_count; }
+      std::chrono::milliseconds get_heartbeat_timeout() const { return heartbeat_timeout; }
 
       fc::microseconds get_connector_period() const;
 
@@ -874,11 +875,12 @@ namespace eosio {
    public:
       enum class connection_state { connecting, connected, closing, closed  };
 
-      explicit connection( const string& endpoint, const string& listen_address );
+      explicit connection( const string& endpoint, const string& listen_address, std::chrono::milliseconds heartbeat_timeout );
       /// @brief ctor
       /// @param socket created by boost::asio in fc::listener
       /// @param address identifier of listen socket which accepted this new connection
-      explicit connection( tcp::socket&& socket, const string& listen_address, size_t block_sync_rate_limit );
+      explicit connection( tcp::socket&& socket, const string& listen_address, size_t block_sync_rate_limit,
+                           std::chrono::milliseconds heartbeat_timeout );
       ~connection() = default;
 
       connection( const connection& ) = delete;
@@ -911,9 +913,6 @@ namespace eosio {
       size_t get_block_sync_bytes_sent() const { return block_sync_total_bytes_sent.load(); }
       bool get_block_sync_throttling() const { return block_sync_throttling.load(); }
       boost::asio::ip::port_type get_remote_endpoint_port() const { return remote_endpoint_port.load(); }
-      void set_heartbeat_timeout(std::chrono::milliseconds msec) {
-         hb_timeout = msec;
-      }
 
       uint64_t get_peer_ping_time_ns() const { return peer_ping_time_ns; }
 
@@ -1030,7 +1029,7 @@ namespace eosio {
       /** @} */
       // timestamp for the lastest message
       std::chrono::steady_clock::time_point       latest_msg_time{std::chrono::steady_clock::time_point::min()};
-      std::chrono::milliseconds                   hb_timeout{std::chrono::milliseconds{def_keepalive_interval}};
+      const std::chrono::milliseconds             hb_timeout;
       std::chrono::steady_clock::time_point       latest_blk_time{std::chrono::steady_clock::time_point::min()};
 
       bool connected() const;
@@ -1303,7 +1302,7 @@ namespace eosio {
 
    //---------------------------------------------------------------------------
 
-   connection::connection( const string& endpoint, const string& listen_address )
+   connection::connection( const string& endpoint, const string& listen_address, std::chrono::milliseconds heartbeat_timeout )
       : peer_addr( endpoint ),
         strand( my_impl->thread_pool.get_executor() ),
         socket( new tcp::socket( my_impl->thread_pool.get_executor() ) ),
@@ -1313,14 +1312,16 @@ namespace eosio {
         sync_response_expected_timer( my_impl->thread_pool.get_executor() ),
         last_handshake_recv(),
         last_handshake_sent(),
-        p2p_address( endpoint )
+        p2p_address( endpoint ),
+        hb_timeout( heartbeat_timeout )
    {
       my_impl->mark_bp_connection(this);
       update_endpoints();
       fc_ilog( logger, "created connection - ${c} to ${n}", ("c", connection_id)("n", endpoint) );
    }
 
-   connection::connection(tcp::socket&& s, const string& listen_address, size_t block_sync_rate_limit)
+   connection::connection(tcp::socket&& s, const string& listen_address, size_t block_sync_rate_limit,
+                          std::chrono::milliseconds heartbeat_timeout)
       : peer_addr(),
         block_sync_rate_limit(block_sync_rate_limit),
         strand( my_impl->thread_pool.get_executor() ),
@@ -1329,7 +1330,8 @@ namespace eosio {
         connection_id( ++my_impl->current_connection_id ),
         sync_response_expected_timer( my_impl->thread_pool.get_executor() ),
         last_handshake_recv(),
-        last_handshake_sent()
+        last_handshake_sent(),
+        hb_timeout( heartbeat_timeout )
    {
       update_endpoints();
       fc_dlog( logger, "new connection - ${c} object created for peer ${address}:${port} from listener ${addr}",
@@ -3139,7 +3141,8 @@ namespace eosio {
                return false;
             });
 
-            connection_ptr new_connection = std::make_shared<connection>(std::move(socket), listen_address, limit);
+            connection_ptr new_connection = std::make_shared<connection>(
+               std::move(socket), listen_address, limit, connections.get_heartbeat_timeout());
             new_connection->strand.post([new_connection, this]() {
                if (new_connection->start_session()) {
                   connections.add(new_connection);
@@ -4987,8 +4990,7 @@ namespace eosio {
 
       resolver->async_resolve(host, port,
          [resolver, host = host, port = port, peer_address = peer_address, listen_address = listen_address, this]( const boost::system::error_code& err, const tcp::resolver::results_type& results ) {
-            connection_ptr c = std::make_shared<connection>( peer_address, listen_address );
-            c->set_heartbeat_timeout( heartbeat_timeout );
+            connection_ptr c = std::make_shared<connection>( peer_address, listen_address, heartbeat_timeout );
             std::lock_guard g( connections_mtx );
             auto [it, inserted] = connections.emplace( connection_detail{
                .host = peer_address,
