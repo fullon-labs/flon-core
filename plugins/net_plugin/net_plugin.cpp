@@ -1659,14 +1659,14 @@ namespace eosio {
          if (!my_impl->sync_master->syncing_from_peer()) {
             const std::chrono::milliseconds timeout = std::max(hb_timeout/2, 2*std::chrono::milliseconds(config::block_interval_ms));
             if (std::chrono::steady_clock::now() > latest_blk_time + timeout) {
-               peer_wlog(this, "half heartbeat timed out, sending handshake");
+               peer_dlog(this, "no recent blocks from peer, sending handshake");
                send_handshake();
-               return;
             }
          }
 
       }
 
+      // Keep probing transport liveness even when the peer has no new blocks.
       org = std::chrono::nanoseconds{0};
       send_time();
    }
