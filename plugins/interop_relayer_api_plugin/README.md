@@ -122,6 +122,21 @@ JSON using the current target ABI and returns the exact bytes in
 the binding executes on chain. If it becomes unavailable, prepare again and
 sign the new request.
 
+The optional boolean `allow_preferred_account` defaults to `false`. The example
+enables it only for Armonia. On enabled routes, pass the wallet's original
+account name as `preferred_account`. The relayer uses it if it is an available
+12-character FullOn name containing only `1-5` and `a-z`. If the name is
+invalid or occupied, the relayer allocates a name using `account_prefix`.
+Include the echoed
+`preferred_account` when submitting. Binding verifies the wallet signature
+for the selected FullOn account. It does not check Armonia account ownership.
+
+Automatically allocated names have 12 characters. Set the optional
+`account_prefix` on each route to 1–11 characters from `1-5` and `a-z`.
+Routes without this field, including built-in routes, use `i`. The example sets
+`arm` for Armonia, `spk` for Spark, `btc` for Bitcoin, `eth` for Ethereum,
+`bas` for Base, `arb` for Arbitrum, `sol` for Solana, `trx` for Tron.
+
 ## Submit
 
 `POST /v1/interop/submit`
