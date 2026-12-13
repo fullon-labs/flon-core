@@ -218,6 +218,14 @@ Required unique index:
 The referenced legacy `permission_object` must exist. Deleting a permission deletes its quantum object in the
 same undo session. Renaming is not supported by the current permission model.
 
+Maintain a separate consensus authorization generation per permission level, initially zero. Increment it on
+bind, cancellation, finalization, completed recovery, changes to authority or key policy, and deletion of a
+previously bound permission. Retain the counter across deletion and recreation. Include it in snapshots,
+undo, permission queries and every QSA claim. Reject counter or epoch overflow. Ordinary reuse and rotation
+preserve the generation. The generation distinguishes separate bindings even if a wallet restores the same
+key, epoch and commitment after cancellation. A transition-era reuse signature must also become stale at
+finalization even when finalization retains the key.
+
 ### 6.1 Permission modes
 
 | State | Legacy transaction | Quantum transaction | Security meaning |
@@ -244,6 +252,9 @@ The current `transaction`, `signed_transaction`, signature digest, K1/R1/WA reco
 packing, and APIs remain byte-for-byte unchanged. Transactions without the QSA-V1 extension follow only the
 legacy path.
 
+The legacy path still checks the current mode of every permission it relies on, including ancestor and
+delegated authority traversal. Omitting the extension cannot satisfy a quantum-only level with a legacy key.
+
 ### 7.2 Quantum-safe signed transaction V1
 
 To minimize consensus-format disruption, QSA-V1 is represented by:
@@ -258,6 +269,7 @@ quantum_authorization_claim_v1 {
     permission_level permission
     uint16           algorithm_id          // ML-DSA-65
     uint8            key_action            // reuse or rotate
+    uint64           generation            // permission generation before this transaction
     uint64           epoch
     checksum256      previous_commitment
     optional<checksum256> next_commitment   // required only for rotate
@@ -285,7 +297,11 @@ state is retained or rotated without circularly signing its own signature bytes.
 ### 7.3 Mixed authorization
 
 A transaction may contain legacy signatures for unmigrated permissions and quantum signatures for migrated
-permissions. Every declared action authorization must be satisfied exactly once by the appropriate mode. Unused
+permissions. Resolve each distinct declared permission once per transaction, even if several actions require
+it. In transition select one authorization path for an ordinary claim. The single-purpose `finalizeqs`
+transaction is the exception: consume both signatures for the same target, count one authorization and apply
+the lifecycle action once. Require one top-level finalize action and no context-free actions; reject migration
+management through inline, deferred or generated actions. Unused
 legacy signatures, unused quantum claims, duplicate claims, and claims for permissions not declared by an action
 are rejected.
 
@@ -306,6 +322,7 @@ quantum_signature_digest_i = SHA256(
  || raw_pack(claim_i.permission)
  || uint16_be(claim_i.algorithm_id)
  || uint8(claim_i.key_action)
+ || uint64_be(claim_i.generation)
  || uint64_be(claim_i.epoch)
  || claim_i.previous_commitment
  || raw_pack(claim_i.next_commitment)
@@ -328,14 +345,14 @@ This binds the proof to:
 
 For every quantum authorization `account@permission` at epoch `n`:
 
-1. Read a finalized or otherwise trusted state response containing `(algorithm_id, key_policy, epoch, C_n)`.
+1. Read a finalized or otherwise trusted state response containing `(algorithm_id, key_policy, generation, epoch, C_n)`.
 2. Load `(SK_n, PK_n)` and verify locally that `Commit(PK_n, epoch=n) == C_n`.
 3. Choose `reuse` only when the stored policy is `reuse_until_rotation`; otherwise choose `rotate`.
 4. For `reuse`, omit `next_commitment` and keep the current key and epoch after success.
 5. For `rotate`, run the FIPS 204 ML-DSA-65 key-generation algorithm with a cryptographically secure random
    source to produce `(SK_(n+1), PK_(n+1))`; do not derive it by converting a legacy K1/R1 key.
 6. For `rotate`, compute `C_(n+1) = Commit(PK_(n+1), epoch=n+1)` and include it in the claim.
-7. Build the transaction and claim containing the signed key action, `C_n`, and epoch `n`.
+7. Build the transaction and claim containing the signed key action, generation, `C_n`, and epoch `n`.
 8. Compute the quantum signature digest and sign it with `SK_n` using ML-DSA-65.
 9. Submit the packed transaction and retain all key material required by pending transactions.
 10. After a rotation becomes irreversible, securely erase `SK_n` and promote
@@ -353,11 +370,12 @@ Nodes use the following deterministic order:
 1. Decode the packed transaction with strict byte and count limits.
 2. Reject QSA-V1 material unless the protocol feature is active.
 3. Validate extension ordering, claim ordering, exact sizes, algorithm IDs, and claim/signature cardinality.
-4. Apply TAPOS, expiration, duplicate transaction, blacklist, and subjective admission checks.
+4. Apply TAPOS, expiration and duplicate transaction checks. Subjective admission policy applies to local
+   acceptance only; historical block validity uses the consensus rules active at that height.
 5. Recover and verify legacy signatures on the bounded chain thread pool.
 6. For each quantum claim, load the matching `quantum_permission_object`.
 7. Require `mode` to allow quantum authorization.
-8. Compare account, permission, algorithm, epoch, and `previous_commitment` with state. Validate `key_action`
+8. Compare account, permission, algorithm, generation, epoch, and `previous_commitment` with state. Validate `key_action`
    against the stored `key_policy`: `rotate_per_transaction` rejects `reuse`.
 9. Recompute the commitment from the supplied 1952-byte public key and compare it in constant time.
 10. Verify the 3309-byte ML-DSA-65 signature over the claim digest.
@@ -449,6 +467,7 @@ Introduce a system operation conceptually named `bindqs`:
 ```text
 bindqs {
     permission_level permission
+    uint64           expected_generation // compare before creating the binding
     uint16           algorithm_id
     uint64           initial_epoch       // must be 0
     checksum256      initial_commitment  // commitment to PK_0
@@ -489,6 +508,14 @@ A fork undoing finalization restores the prior state. Once finalization is irrev
 has permanently lost its ordinary signing authority for this permission. Other permissions using that
 same key remain independent. Historical blocks keep their original keys and signatures for replay.
 
+Check both credentials against the pre-transaction authority. The action handler consumes that validation
+result even when Section 10 has already provisionally rotated the commitment. Advance the generation and
+change the mode in the same undo session. Scope the legacy signature to finalization of this exact level.
+All control paths, including native updateauth/deleteauth and linkauth/unlinkauth, must preserve the boundary:
+if an operation could replace, remove or route around a quantum-only authority, require the affected level's
+quantum consent or its explicitly activated recovery procedure. Apply the same rule to proxy and inline
+actions. During transition cancel and rebind before replacing the underlying legacy authority.
+
 ### 12.3 Recovery
 
 A permanent legacy fallback defeats the quantum-only security claim. Recovery must therefore be an explicit
@@ -526,14 +553,22 @@ may proceed under the normal expiry and delay checks. Otherwise the proposal sta
 participant may approve the original proposal again using its current quantum permission. An already
 executed proposal stays executed. Ordinary key rotation within quantum-only mode preserves approvals.
 
-Implementation requirement for activation: expose a fork-reversible, permission-specific migration
-generation to the upgraded contract. Finalization advances it atomically; it must not alias an earlier
-generation if a permission is deleted and recreated. Record the current generation on each approval.
+Implementation requirement for activation: expose a fork-reversible, permission-specific approval generation
+to the upgraded contract. This counter advances at finalization, completed recovery and deletion of the
+permission. Binding, cancellation and ordinary rotation leave it unchanged, so transition can preserve
+existing votes even as the transaction-signing generation advances. Preserve the approval counter across
+deletion/recreation and in snapshots; reject overflow. Record the current approval generation on each approval.
 Treat existing untagged approvals as legacy generation zero. At both approval and execution, ignore stale
 entries and allow the participant to replace its stale entry for the same proposal without a duplicate
 vote. Preserve explicit invalidations, expiry and cancellation. If stale approvals caused the execution
 delay to start, require the full delay again from a qualifying fresh quorum unless continuous quorum
-can be established from unaffected approvals. Block order determines which generation applies, including
+can be established from unaffected approvals. When continuity cannot be proven from stored records, restart
+the delay at fresh quorum recognition. Compare generation at execution as well as approval. A generation
+change for recovery invalidates pending votes too. The stored approval attests only to the exact proposal;
+the executor's signature does not replace a missing vote. A QSA approval is a normal immediate transaction;
+the proposal delay belongs to the contract. Reject migration-management proposals and any proposal relying
+on embedded QSA claims until the executor can preserve and validate their full signed transaction semantics.
+Block order determines which generation applies, including
 within one block. The current account-wide timestamp-based `invalidate` action is unsuitable as an
 automatic per-permission cutover. Deploy and verify this contract/runtime integration before permitting
 finalization for participating permissions.
@@ -561,12 +596,19 @@ classical-only external authorization retains that trust assumption.
    requests their original version only where still supported; otherwise expire and prepare them again.
 4. **Upgrade the outer signer before switching its permission.** Exercise prepare, submit, inclusion and
    offline replay using an eligible test permission. The signer must construct the QSA claim, obtain the
-   current epoch and commitment, and attach the complete ML-DSA key and signature. For a concurrent
+   current generation, epoch and commitment, and attach the complete ML-DSA key and signature. For a concurrent
    relayer, reuse permits distinct same-epoch submissions; strict rotation requires serialized signing
    and durable successor-key handling. Drain or reconcile pending submissions before the production
    relayer runs `bindqs` and dual-authorized `finalizeqs`. After cutover, rebuild stale outer transactions
    only after checking inclusion and whether the original external intent is still valid and unused.
    If QSA submission fails, pause the affected route; legacy signing cannot authorize a quantum-only relayer.
+
+For versioned binding and recovery routes include the expected target generation and the exact operation
+payload in the external signed intent. The proxy checks these against execution-time state and consumes the
+scoped nonce atomically with successful execution. A different relayer, outer transaction ID or signer epoch
+must not permit a second execution. Disable old route versions for a migrated binding wherever they could
+alter the same authority without equivalent checks. Reconcile against canonical contract state after a fork;
+a local submission receipt or relayer nonce cache is insufficient.
 
 ## 13. Forks, retries, concurrency, and key retention
 
@@ -579,6 +621,11 @@ classical-only external authorization retains that trust assumption.
 - Exactly one current epoch exists per permission, but `reuse_until_rotation` permits multiple in-flight reuse
   transactions within it. Wallets must not create competing rotation branches.
 - The node rejects stale epochs and commitment mismatches before contract execution.
+- Same height confers no ordering guarantee. Recheck state at the transaction's actual block position,
+  even after successful mempool verification. On a given fork, reuse A, failed rotation B, then reuse C
+  leaves C eligible; replacing B with a successful rotation makes C stale. A producer omits stale C;
+  including it as an executed transaction fails block validation. Duplicate transaction IDs remain subject
+  to normal replay checks even if the ML-DSA signature bytes differ.
 - State changes for multiple quantum permissions in one transaction are atomic; partial rotation is impossible.
 - QSA-V1 rejects `delay_sec > 0` and rejects quantum claims on deferred, generated, or implicit transactions.
   Supporting those paths later requires a separate specification for whether rotation occurs at scheduling or
@@ -751,6 +798,15 @@ signature submissions without making rejection behavior consensus-dependent.
 
 ### 20.2 Consensus tests
 
+- Repeat one permission across actions, require exactly one lifecycle advance; finalize with rotate verifies
+  against the old commitment. Reject single-signed finalize and rollback all writes on action failure.
+- Replay a transition-era reuse after finalize/reuse and after cancel/rebind with identical initial H.
+  Verify generation mismatch, deletion/recreation, snapshot restore and fork undo.
+- Exercise failed versus successful rotations between same-block reuses, reordered arrivals, duplicate IDs
+  and cached signatures applied to changed state. Check legacy parent updates, relinking and inline dispatch.
+- Reuse a signed external intent through two relayers, across protocol versions and after recovery. Only
+  the authorized canonical execution may consume the nonce. Recheck the contract's state after a fork.
+
 - Reject migration of native 2-of-3, delegated and wait-based authorities; exercise their original thresholds.
 - Exercise pending proposals in both approval table formats. Finalize between approval and execution in the
   same block; test stale-vote replacement, unaffected quorum, delay restart, expiry and fork undo.
@@ -797,7 +853,7 @@ signature submissions without making rejection behavior consensus-dependent.
 
 ## 21. Open decisions requiring approval
 
-1. Is V1 intentionally limited to direct 1-of-1 permissions?
+1. V1 supports direct 1-of-1 bindings. Which delegated-authority integration fixtures must pass before activation?
 2. Should the required transition stage have a maximum lifetime?
 3. What recovery permission and delay are acceptable without weakening the quantum-only claim?
 4. Should the commitment remain SHA-256 or use SHA3-256/SHAKE256 for a more uniform post-quantum profile?
