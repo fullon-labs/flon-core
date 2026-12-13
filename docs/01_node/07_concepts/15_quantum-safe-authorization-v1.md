@@ -11,55 +11,38 @@ content_title: Quantum-Safe Authorization V1 Detailed Design
 | Algorithm | ML-DSA-65, FIPS 204 |
 | Public key | Exactly 1952 bytes |
 | Signature | Exactly 3309 bytes |
-| Historical authorization data | Complete public key and signature in every QSA signed transaction |
-| Commitment hash | SHA-256 with domain separation and canonical encoding |
+| Permission key | Full canonical ML-DSA-65 public key |
+| Historical authorization data | Initial key in binding, successor in rotation, signature in each authorization |
+
 | Key lifecycle | Per-transaction rotation or explicit reuse, selected per permission |
 | Compatibility | Legacy and quantum-safe transactions coexist after protocol activation |
 
 ## 1. Executive summary
 
-Quantum-Safe Authorization V1 (QSA-V1) adds a key-evolving authorization mode for a specific
-`account@permission`. The consensus state does not store the full ML-DSA public key. Instead, it stores a
-32-byte commitment to the public key that is authorized to sign one or more transactions until rotation.
-
-QSA-V1 supports a permission-level key lifecycle policy. Users may select strict one-time keys, where every
-successful authorization rotates to a new commitment, or explicitly reusable keys, where the same ML-DSA key
-may authorize multiple transactions until an authorized rotation replaces it. The policy is consensus state and
-cannot be weakened by an ordinary transaction.
-
-For authorization epoch `n`:
-
-1. State contains commitment `C_n` to public key `PK_n`.
-2. A reuse transaction carries `PK_n`, keeps epoch `n` and commitment `C_n`, and is signed by `SK_n`.
-3. A rotation transaction additionally carries commitment `C_(n+1)` to a newly generated `PK_(n+1)`.
-4. Every validating node checks `Commit(PK_n) == C_n` and verifies the ML-DSA-65 signature. It either retains
-   `(n, C_n)` or atomically replaces it with `(n+1, C_(n+1))`, according to the stored policy and signed action.
-
-This means `PK_(n+1)` is not placed in transaction `n` and is not disclosed when `C_(n+1)` is recorded. It is
-revealed only in a later transaction that uses it as the current verification key. It does **not** make
-`PK_n` private after use: a public key included in a transaction is part of block history and can be retained
-permanently by nodes, indexers, and observers. The precise claim is therefore:
-
-> Full public keys are not stored in persistent permission state. The next public key remains hidden behind a
-> commitment until its first use. A public key revealed in a transaction is public blockchain data.
+Quantum-Safe Authorization V1 (QSA-V1) registers one current ML-DSA-65 public key per
+`account@permission`. At epoch n, a reuse transaction identifies the permission and signs with SK_n.
+A rotation signs with the same current key and carries the complete successor PK_(n+1).
+The node gets PK_n from the permission state immediately before the transaction. Only successful
+rotation installs the new key and advances the epoch. Binding and rotation publish their keys on inclusion;
+a wallet transmitting either operation also discloses the proposed key to its peers.
 
 ### 1.1 Key lifecycle policies
 
 | Policy | Allowed signed action | State transition | Intended use |
 | --- | --- | --- | --- |
-| `rotate_per_transaction` | `rotate` only | `(n, C_n) -> (n+1, C_(n+1))` | One successful authorization per epoch; wallet generates a fresh successor |
-| `reuse_until_rotation` | `reuse` or `rotate` | `reuse` keeps `(n, C_n)`; `rotate` advances it | High-frequency or batched transactions |
+| `rotate_per_transaction` | `rotate` only | `(n, PK_n) -> (n+1, PK_(n+1))` | One successful authorization per epoch; wallet generates a fresh successor |
+| `reuse_until_rotation` | `reuse` or `rotate` | `reuse` keeps `(n, PK_n)`; `rotate` advances it | High-frequency or batched transactions |
 
 The following invariants apply to both policies:
 
-- Consensus state authorizes exactly one `(epoch, commitment)` for each quantum-safe `account@permission`.
-- A transaction reveals only the currently authorized public key; a successor public key is represented only by
-  its commitment.
-- A stale epoch, public key, or commitment is rejected before action execution.
-- The signed digest binds the lifecycle action and, for rotation, the exact successor commitment.
+- Consensus state authorizes exactly one `(epoch, public key)` for each quantum-safe `account@permission`.
+- A reuse claim contains no public-key bytes. A rotate claim carries exactly one successor key.
+- The verifier checks the signed permission, generation, epoch and lifecycle action against pre-state.
+- The signed transaction digest covers the exact successor bytes.
+
 - A private key is erased only after the rotation that retires it becomes irreversible.
 
-With `reuse_until_rotation`, multiple distinct transactions may carry the same public key and succeed at the same
+With `reuse_until_rotation`, multiple distinct transactions may use the same registered key and succeed at the same
 block height or across heights. If a block also contains a rotation for that permission, transactions are applied
 in block order: reuse transactions before the rotation remain valid, while any old-key transaction after the
 rotation is stale and invalid. Wallets and producers should therefore place the rotation last in a same-height
@@ -70,7 +53,7 @@ chain execution.
 
 The initial concept is preserved, with the following security-critical refinements.
 
-### 2.1 Bind commitments to a permission, not only an account
+### 2.1 Bind registered keys to a permission, not only an account
 
 FullOn permissions are identified by `account@permission`, and an account may have `owner`, `active`, custom
 permissions, delegated accounts, weights, and delays. A single account-level hash cannot identify which
@@ -78,14 +61,13 @@ permission is being satisfied. QSA-V1 therefore keys all state by `permission_le
 
 ### 2.2 First binding must not skip authorization
 
-Accepting an arbitrary ML-DSA public key when no commitment exists would allow anyone to claim an unmigrated
-account. The first commitment must be installed by a transaction that satisfies the permission's existing legacy
+Accepting an arbitrary ML-DSA public key when no public key exists would allow anyone to claim an unmigrated
+account. The first public key must be installed by a transaction that satisfies the permission's existing legacy
 authority. There is no unauthenticated bootstrap path.
 
-### 2.3 Use a canonical, domain-separated commitment
+### 2.3 Bind the signed instruction to the chain and permission
 
-Text concatenation such as `sha256(account + public_key)` is ambiguous and permits cross-protocol or cross-chain
-reuse. The normative commitment includes fixed-width fields, the chain ID, permission, algorithm, and epoch.
+Use the canonical digest in Section 8, including the full unsigned transaction and its claims.
 
 ### 2.4 Quantum-only permissions cannot silently fall back to legacy keys
 
@@ -98,12 +80,10 @@ Existing K1/R1 permissions pass through transition mode during migration. This m
 ### 3.1 Goals
 
 - Add ML-DSA-65 transaction authorization without changing legacy transaction semantics.
-- Store only a 32-byte public-key commitment in consensus permission state.
-- Support both mandatory per-transaction rotation and explicit key reuse, selected per permission.
-- Keep the successor public key undisclosed until a rotation has made its commitment current and a later
-  transaction first uses it.
-- Bind signatures to the chain, complete transaction, permission, epoch, lifecycle action, and optional next
-  commitment.
+- Store the full current public key and lifecycle metadata in the permission's quantum state.
+- Support mandatory per-transaction rotation and explicit reuse, selected per permission.
+- Bind signatures to the chain, transaction, permission, generation, epoch, action and optional successor key.
+
 - Make fork rollback, replay, snapshots, state history, and transaction tracing deterministic.
 - Bound CPU, memory, transaction count, and byte amplification caused by large ML-DSA material.
 - Provide an explicit, legacy-authorized migration and recovery policy.
@@ -127,7 +107,6 @@ QSA-V1 uses ML-DSA-65 as specified by FIPS 204.
 | Public key | 1952 bytes |
 | Private key expanded form | 4032 bytes |
 | Signature | 3309 bytes |
-| Commitment | 32 bytes |
 
 Only the exact FIPS 204 encodings are accepted. Non-canonical encodings, wrong lengths, unknown algorithm IDs,
 and trailing bytes are consensus errors.
@@ -150,10 +129,8 @@ cryptographically secure random source. It produces:
 - the corresponding ML-DSA-65 private key `SK_n`, whose expanded encoding is exactly 4032 bytes when that
   representation is used.
 
-The newly generated `PK_(n+1)` remains local while only its commitment `C_(n+1)` is submitted in transaction
-`n`. Private keys are never transmitted to a node or written to chain state. Implementations must protect key
-material at rest and avoid logging or swapping it where practical. `SK_n` is securely erased only after the
-rotation that retires epoch `n` becomes irreversible; reusable keys remain available until that point.
+Persist a newly generated successor before broadcasting the transaction that registers it. Keep the retiring
+private key through reversible inclusion. Erase it only after confirming the retiring block is irreversible.
 
 ### 4.2 Algorithm identifier
 
@@ -163,30 +140,12 @@ rotation that retires epoch `n` becomes irreversible; reusable keys remain avail
 
 All other values are reserved and rejected until activated by a later protocol feature.
 
-## 5. Commitment construction
+## 5. Registered public-key encoding
 
-The conceptual formula remains `SHA-256(account, public_key)`, but the consensus formula is canonical:
-
-```text
-C_n = SHA256(
-    utf8("FLON-QS-COMMIT-v1")             // 17 bytes, no terminator
- || chain_id                              // 32 bytes
- || account_name.value                    // uint64, big-endian
- || permission_name.value                 // uint64, big-endian
- || algorithm_id                          // uint16, big-endian
- || epoch                                 // uint64, big-endian
- || public_key_length                     // uint16, big-endian; must be 1952
- || public_key                            // exactly 1952 bytes
-)
-```
-
-The stored `epoch` and committed `epoch` must agree. Including the epoch prevents a previously used public key
-commitment from being reintroduced at a different position without an explicit recovery operation. Including
-`chain_id` prevents the same commitment from being copied to another FullOn chain.
-
-SHA-256 provides approximately 128 bits of generic preimage security against an ideal quantum adversary under
-Grover's algorithm. This is the intended V1 security level. Algorithm agility is retained so a later protocol
-feature can introduce a different commitment hash without reinterpreting V1 bytes.
+Use the exact 1952-byte FIPS 204 ML-DSA-65 public-key encoding on bind, rotate, recover and in state.
+A wallet may display a locally derived fingerprint. It has no authorization or wire-format role.
+Registration authorizes a key only for its named permission. Possession is demonstrated by signing
+at finalization or use; structural validation of the successor does not establish possession.
 
 ## 6. Consensus state model
 
@@ -204,7 +163,7 @@ quantum_permission_object {
     uint8              mode               // transition or quantum_only
     uint8              key_policy         // rotate_per_transaction or reuse_until_rotation
     uint64             epoch
-    checksum256        current_commitment
+    bytes[1952]        current_public_key
     block_timestamp    last_rotated_at
 }
 ```
@@ -223,7 +182,7 @@ bind, cancellation, finalization, completed recovery, changes to authority or ke
 previously bound permission. Retain the counter across deletion and recreation. Include it in snapshots,
 undo, permission queries and every QSA claim. Reject counter or epoch overflow. Ordinary reuse and rotation
 preserve the generation. The generation distinguishes separate bindings even if a wallet restores the same
-key, epoch and commitment after cancellation. A transition-era reuse signature must also become stale at
+key and epoch after cancellation. A transition-era reuse signature must also become stale at
 finalization even when finalization retains the key.
 
 ### 6.1 Permission modes
@@ -271,8 +230,7 @@ quantum_authorization_claim_v1 {
     uint8            key_action            // reuse or rotate
     uint64           generation            // permission generation before this transaction
     uint64           epoch
-    checksum256      previous_commitment
-    optional<checksum256> next_commitment   // required only for rotate
+    optional<bytes[1952]> next_public_key   // required only for rotate
 }
 
 quantum_authorization_extension_v1 {
@@ -281,7 +239,6 @@ quantum_authorization_extension_v1 {
 
 quantum_signature_v1 {
     uint16           claim_index
-    bytes[1952]      current_public_key
     bytes[3309]      signature
 }
 ```
@@ -289,10 +246,9 @@ quantum_signature_v1 {
 Claims are sorted strictly by `(account, permission)` and duplicates are rejected. Signature entries are sorted
 by `claim_index`, contain exactly one entry per claim, and cannot refer outside the claim vector.
 
-The current public key is outside persistent permission state but is still serialized in the packed transaction
-and block history. A `reuse` claim must omit `next_commitment`; a `rotate` claim must include it. The action and
-optional `next_commitment` are inside the transaction extension, so the current signature commits to whether
-state is retained or rotated without circularly signing its own signature bytes.
+Signature entries carry only the claim index and signature. The unsigned claim carries the successor
+for rotate, and omits it for reuse. Reject a redundant current key, a missing or unexpected successor,
+unknown tags and extra bytes. The entire claim is covered by the signed transaction digest.
 
 ### 7.3 Mixed authorization
 
@@ -324,8 +280,7 @@ quantum_signature_digest_i = SHA256(
  || uint8(claim_i.key_action)
  || uint64_be(claim_i.generation)
  || uint64_be(claim_i.epoch)
- || claim_i.previous_commitment
- || raw_pack(claim_i.next_commitment)
+ || raw_pack(claim_i.next_public_key)
 )
 ```
 
@@ -349,14 +304,14 @@ This binds the proof to:
 
 For every quantum authorization `account@permission` at epoch `n`:
 
-1. Read a finalized or otherwise trusted state response containing `(algorithm_id, key_policy, generation, epoch, C_n)`.
-2. Load `(SK_n, PK_n)` and verify locally that `Commit(PK_n, epoch=n) == C_n`.
+1. Read a finalized or otherwise trusted state response containing `(algorithm_id, key_policy, generation, epoch, PK_n)`.
+2. Load `(SK_n, PK_n)` and verify locally that the local public key matches the registered bytes.
 3. Choose `reuse` only when the stored policy is `reuse_until_rotation`; otherwise choose `rotate`.
-4. For `reuse`, omit `next_commitment` and keep the current key and epoch after success.
+4. For `reuse`, omit `next_public_key` and keep the current key and epoch after success.
 5. For `rotate`, run the FIPS 204 ML-DSA-65 key-generation algorithm with a cryptographically secure random
    source to produce `(SK_(n+1), PK_(n+1))`; do not derive it by converting a legacy K1/R1 key.
-6. For `rotate`, compute `C_(n+1) = Commit(PK_(n+1), epoch=n+1)` and include it in the claim.
-7. Build the transaction and claim containing the signed key action, generation, `C_n`, and epoch `n`.
+6. For `rotate`, include the complete PK_(n+1) in the claim.
+7. Build the transaction and claim containing the signed key action, generation and epoch `n`.
 8. Compute the quantum signature digest and sign it with `SK_n` using ML-DSA-65.
 9. Submit the packed transaction and retain all key material required by pending transactions.
 10. After a rotation becomes irreversible, securely erase `SK_n` and promote
@@ -379,19 +334,19 @@ Nodes use the following deterministic order:
 5. Recover and verify legacy signatures on the bounded chain thread pool.
 6. For each quantum claim, load the matching `quantum_permission_object`.
 7. Require `mode` to allow quantum authorization.
-8. Compare account, permission, algorithm, generation, epoch, and `previous_commitment` with state. Validate `key_action`
+8. Compare account, permission, algorithm, generation and epoch with state. Validate `key_action`
    against the stored `key_policy`: `rotate_per_transaction` rejects `reuse`.
-9. Recompute the commitment from the supplied 1952-byte public key and compare it in constant time.
-10. Verify the 3309-byte ML-DSA-65 signature over the claim digest.
+9. Load the full registered public key from this permission's pre-transaction state.
+10. With that key verify the 3309-byte ML-DSA-65 signature over the claim digest.
 11. Run ordinary action authorization, treating successfully verified claims only as satisfaction for their exact
     declared permissions.
-12. For `reuse`, require `next_commitment` to be absent and leave authorization state unchanged. For `rotate`,
-    require `next_commitment`, reject equality with the current commitment, and provisionally update to
-    `(epoch+1, next_commitment)` inside the transaction's database undo session before executing actions.
+12. For `reuse`, require `next_public_key` to be absent and leave authorization state unchanged. For `rotate`,
+    require `next_public_key`, reject equality with the current public key, and provisionally update to
+    `(epoch+1, next_public_key)` inside the transaction's database undo session before executing actions.
 13. Execute all actions. An action that legitimately deletes the permission also deletes its quantum object; it
     must not be recreated after action execution.
 14. Commit all provisional authorization-state changes if and only if the entire transaction succeeds.
-15. On failure, fork switch, abort, or replay exception, roll back all commitment changes with the rest of the
+15. On failure, fork switch, abort, or replay exception, roll back all public key changes with the rest of the
     transaction state.
 
 ```mermaid
@@ -401,41 +356,37 @@ sequenceDiagram
     participant C as Chain execution thread
     participant S as Consensus state
 
-    W->>W: Select signed reuse or rotate action
+    W->>W: Sign claim and optional successor with current private key
+    W->>A: Submit transaction and signature
+    A->>C: Forward bounded transaction
+    C->>S: Read current public key, policy, generation and epoch
+    C->>C: Check claim and verify signature with pre-state key
     opt Rotate
-        W->>W: Generate PK(n+1), SK(n+1) and compute C(n+1)
+        C->>S: Provisionally install successor and advance epoch
     end
-    W->>A: Submit transaction with PK(n), action, optional C(n+1), signature
-    A->>A: Check sizes and verify ML-DSA proof
-    A->>C: Queue verified transaction metadata
-    C->>S: Read C(n), epoch, permission mode
-    C->>C: Check Commit(PK(n)) equals C(n)
-    C->>C: Check authorization
-    alt Reuse
-        C->>S: Retain C(n), epoch
-    else Rotate
-        C->>S: Provisionally store C(n+1), epoch+1 in undo session
-    end
+
     C->>C: Execute actions
     alt Entire transaction succeeds
         C->>S: Commit undo session
     else Failure or fork rollback
-        C-->>S: Roll back to C(n), epoch
+        C-->>S: Roll back to PK(n), epoch
     end
 ```
 
 ### 10.1 Independent historical verification
 
-Full blocks must retain the canonical signed transaction, including each claim's index, complete ML-DSA-65
-public key and signature, all legacy signatures, and context-free data used in the signing digest.
+Full blocks retain binding/recovery actions, signed claims, signature entries, all legacy signatures and
+context-free data used in the signing digest. Reuse receipts need no copy of the current key.
+
 Include the QSA signature entries in the authenticated packed transaction digest covered by the receipt and
 block transaction root. Keep the entries outside the unsigned transaction ID and signing digest to avoid
 circular signatures. A different signature for the same unsigned transaction does not create a new spend.
 
 Starting at genesis, a verifier checks the block and receipt commitments, reconstructs protocol activation
 and permission state from preceding transactions, then applies Section 10 in canonical transaction order.
-For every claim it computes Section 5's H from the archived public key and permission context, compares it
-with the current state, reconstructs the signed digest and verifies the archived signature with that same key.
+For each claim, reconstruct the current key from prior successful binding, rotation and recovery on that
+branch. Verify the archived signature using that key before applying any successor in the current transaction.
+
 Only successful transactions advance state. This works offline using public protocol rules and complete
 blocks. An ID-only receipt or pruned signature data is insufficient: report incomplete history, never a
 successful full verification. Replay from a trusted snapshot independently validates only the suffix.
@@ -460,7 +411,7 @@ negative byte vectors. Replay uses block time for expiration, recovery delays an
 (initialize on bind, update on successful rotation or recovery, retain on reuse).
 
 **Snapshot boundary.** Bind the snapshot to its chain ID and exact head block ID. Check that the first
-successor links to that ID. A post-activation snapshot restores QSA objects, both generations including
+successor links to that ID. A post-activation snapshot restores every registered key byte-for-byte, both generations including
 retained deletion counters, pending recovery operations, activated features and ordinary chain/contract
 state (including approvals, nonces and duplicate-transaction history). Reject incompatible or missing
 mandatory sections; initialize empty QSA state only for a verified pre-activation boundary. If a desired
@@ -474,10 +425,10 @@ stateDiagram-v2
     Legacy --> Transition: legacy-authorized bindqs
     Transition --> QuantumOnly: legacy and ML-DSA authorized finalizeqs
     Transition --> Legacy: legacy-authorized cancelqs
-    QuantumOnly --> QuantumOnly: valid ML-DSA reuse retains commitment
-    QuantumOnly --> QuantumOnly: valid ML-DSA rotation advances commitment
+    QuantumOnly --> QuantumOnly: valid ML-DSA reuse retains public key
+    QuantumOnly --> QuantumOnly: valid ML-DSA rotation advances public key
     QuantumOnly --> RecoveryPending: explicit recovery policy
-    RecoveryPending --> QuantumOnly: delayed recovery finalizes new commitment
+    RecoveryPending --> QuantumOnly: delayed recovery finalizes new public key
 ```
 
 The normal quantum transaction path never creates the initial object and never changes its mode. Mode changes are
@@ -488,7 +439,7 @@ explicit system operations with separate audit events.
 Migration is opt-in per permission. Protocol activation leaves existing authorities in place. Migrating
 `alice@active` affects only that permission; `alice@owner` and custom permissions keep their own modes.
 The current legacy authority remains in its permission object. Section 6's separate quantum object stores
-the commitment and lifecycle metadata. V1 requires the direct 1-of-1 authority described in Section 6.1.
+the public key and lifecycle metadata. V1 requires the direct 1-of-1 authority described in Section 6.1.
 
 ### 12.1 Stage 1: bind the new key
 
@@ -500,36 +451,30 @@ bindqs {
     uint64           expected_generation // compare before creating the binding
     uint16           algorithm_id
     uint64           initial_epoch       // must be 0
-    checksum256      initial_commitment  // commitment to PK_0
+    bytes[1952]      initial_public_key  // PK_0
     uint8            key_policy         // rotate_per_transaction or reuse_until_rotation
 }
 ```
 
-1. Generate a fresh ML-DSA-65 key pair locally and back up the private key. Compute
-   `H_0 = Commit(chain_id, alice, active, ML-DSA-65, 0, PK_0)` using Section 5's exact domain tag,
-   field order, lengths and byte encodings. The key input is the new 1952-byte public key.
-2. Sign the transaction containing `bindqs` with the current K1/R1 authority of the target permission.
-   The signed action binds the exact permission, algorithm, initial epoch, commitment and chosen policy.
-3. Validate eligibility, existing authorization and absence of a quantum object. On transaction success,
-   create `(transition, policy, epoch=0, current_commitment=H_0)`. Reject attempts to overwrite an existing
-   binding. The initial operation needs only the commitment. The legacy key remains valid in transition.
-4. Read back the binding and recompute it from the backed-up key before proceeding. If the commitment is
-   wrong, the current legacy authority can cancel the pending migration with `cancelqs` in transition and
-   submit a fresh binding. Cancellation is disabled once the permission is quantum-only.
+1. Generate and back up a fresh ML-DSA-65 key pair locally.
+2. Sign the bind action with the existing K1/R1 authority, covering the exact permission, expected generation,
+   algorithm, epoch zero, full PK_0 and policy.
+3. Check eligibility, generation, key encoding and absence of a quantum object. Install PK_0 in transition
+   on success. Reject overwrite. The existing legacy key remains authorized in transition.
+4. Read back the registered bytes and compare with the backed-up key before finalization. A legacy-authorized
+   cancel in transition permits correction and rebinding. Cancellation is disabled after quantum-only cutover.
 
 ### 12.2 Stage 2: demonstrate possession and retire legacy authorization
 
 Submit a distinct `finalizeqs` transaction naming the target permission. It requires **both** the current
 legacy authorization and a normal Section 7 quantum claim for that exact permission in the same signed
 transaction. This is a migration-specific dual check: neither signature alone satisfies finalization.
-Recheck the direct 1-of-1 eligibility and transition mode at execution. The validator recomputes Section 5's
-commitment from the supplied ML-DSA public key and the **current** epoch, compares it with stored state and
-verifies the ML-DSA signature on the Section 8 digest. If the key rotated during transition, use the latest
-binding. A stale claim fails.
+Recheck eligibility and transition mode at execution. Verify the quantum signature against the currently
+registered key before any rotation. This may be a later key if rotation occurred in transition.
 
 Apply the signed lifecycle action and the mode switch in the same undo session. With mandatory rotation,
-finalization consumes the current epoch and installs the signed successor commitment. With reuse enabled,
-a signed reuse retains the epoch and commitment; a signed rotation advances both. Any failure rolls back
+finalization consumes the current epoch and installs the signed successor public key. With reuse enabled,
+a signed reuse retains the epoch and public key; a signed rotation advances both. Any failure rolls back
 the entire transaction.
 
 **Cutover is defined by successful execution in block order.** A subsequent legacy-only transaction for
@@ -539,7 +484,7 @@ has permanently lost its ordinary signing authority for this permission. Other p
 same key remain independent. Historical blocks keep their original keys and signatures for replay.
 
 Check both credentials against the pre-transaction authority. The action handler consumes that validation
-result even when Section 10 has already provisionally rotated the commitment. Advance the generation and
+result even when Section 10 has already provisionally rotated the public key. Advance the generation and
 change the mode in the same undo session. Scope the legacy signature to finalization of this exact level.
 All control paths, including native updateauth/deleteauth and linkauth/unlinkauth, must preserve the boundary:
 if an operation could replace, remove or route around a quantum-only authority, require the affected level's
@@ -549,10 +494,10 @@ actions. During transition cancel and rebind before replacing the underlying leg
 ### 12.3 Recovery
 
 A permanent legacy fallback defeats the quantum-only security claim. Recovery must therefore be an explicit
-governance choice. The recommended V1 policy is a delayed recovery commitment configured before migration:
+governance choice. The recommended V1 policy is a delayed recovery public key configured before migration:
 
 - recovery is initiated by a separately designated permission;
-- the new commitment is announced with a protocol-defined delay;
+- the new public key is announced with a protocol-defined delay;
 - the current quantum key may cancel during the delay;
 - finalization emits an explicit trace and increments the epoch;
 - no immediate legacy signature bypass exists.
@@ -613,10 +558,10 @@ classical-only external authorization retains that trust assumption.
 
 1. **Inventory existing bindings.** Identify the source signature scheme, destination chain, proxy action,
    target permission and recovery rights. Preserve existing route encodings and bindings. Fields such as
-   `l2_pubkey` have route-specific ABI types and cannot be reinterpreted in place as a commitment.
+   `l2_pubkey` have route-specific ABI types and cannot be reinterpreted in place as a public key.
 2. **Deploy binding support before enabling new requests.** Where binding semantics change, version the
    contract action/ABI and signed message. Bind source network and credential, destination chain ID,
-   proxy, operation, target account and permission, commitment, freshness and replay protection to the
+   proxy, operation, target account and permission, public key, freshness and replay protection to the
    signed intent. Installing or replacing a QSA binding for an existing permission also requires that
    permission's applicable migration or management authorization. An external wallet signature alone
    cannot bypass finalization, substitute a successor, or reset a quantum-only permission.
@@ -626,7 +571,7 @@ classical-only external authorization retains that trust assumption.
    requests their original version only where still supported; otherwise expire and prepare them again.
 4. **Upgrade the outer signer before switching its permission.** Exercise prepare, submit, inclusion and
    offline replay using an eligible test permission. The signer must construct the QSA claim, obtain the
-   current generation, epoch and commitment, and attach the complete ML-DSA key and signature. For a concurrent
+   current generation, epoch and public key, and attach the signature plus the successor key only for rotation. For a concurrent
    relayer, reuse permits distinct same-epoch submissions; strict rotation requires serialized signing
    and durable successor-key handling. Drain or reconcile pending submissions before the production
    relayer runs `bindqs` and dual-authorized `finalizeqs`. After cutover, rebuild stale outer transactions
@@ -642,15 +587,15 @@ a local submission receipt or relayer nonce cache is insufficient.
 
 ## 13. Forks, retries, concurrency, and key retention
 
-- Commitment updates are normal chainbase writes and participate in block undo sessions.
-- A rotation on a fork may reveal `PK_n` without rotating canonical state. The wallet must retain `SK_n` until
+- Public-key updates are normal chainbase writes and participate in block undo sessions.
+- A rotation on a fork may reveal its successor without rotating canonical state. The wallet must retain `SK_n` until
   the rotation is irreversible and may retransmit the same packed transaction while it remains admissible.
 - An expired `reuse` transaction does not change key state and may be rebuilt normally. An expired `rotate`
-  transaction also leaves state at `C_n`; its replacement must use the same `C_(n+1)` until the prior transaction
+  transaction also leaves state at `PK_n`; its replacement must use the same `PK_(n+1)` until the prior transaction
   cannot be accepted on any viable fork, preventing competing successor branches.
 - Exactly one current epoch exists per permission, but `reuse_until_rotation` permits multiple in-flight reuse
   transactions within it. Wallets must not create competing rotation branches.
-- The node rejects stale epochs and commitment mismatches before contract execution.
+- The node rejects stale epochs and public key mismatches before contract execution.
 - Same height confers no ordering guarantee. Recheck state at the transaction's actual block position,
   even after successful mempool verification. On a given fork, reuse A, failed rotation B, then reuse C
   leaves C eligible; replacing B with a successful rotation makes C stale. A producer omits stale C;
@@ -671,7 +616,7 @@ irreversible boundary. If a candidate block fails deterministic validation after
 applied, undo the entire candidate suffix and restore the former valid head. Publish a head as verified only
 after its block has fully committed. Crash recovery must resume from a consistent block revision or rebuild.
 
-The same undo boundary covers commitments, timestamps, modes, generations, recovery records, protocol
+The same undo boundary covers registered keys, timestamps, modes, generations, recovery records, protocol
 activations, duplicate IDs, msig approvals/delays, interop nonces and application effects. Requeue a
 detached transaction only after normal admission against the selected branch. A successful signature check
 can be cached for identical signed bytes under the same verification rules; a cached permission decision,
@@ -703,14 +648,22 @@ After activation:
 Activation is a hard-fork boundary for block validation. All producers, finalizers, API nodes, state-history
 consumers, wallets, and signing services must be upgraded before the first QSA-V1 transaction is accepted.
 
-Recommended rollout:
+NEAR's [NEP-645](https://github.com/near/NEPs/blob/master/neps/nep-0645.md) introduced account
+signatures under a protocol feature, represented large access keys by handles in the state trie, and
+accounted for signature bytes on the wire. FLON adopts those deployment and accounting practices.
+FLON stores the full key per permission to save repeated transmission during reuse.
+The first rollout covers account authorization. Producer and finalizer keys follow their existing rules.
 
-1. Ship binaries with QSA-V1 disabled.
-2. Validate snapshots, replay, APIs, wallet backup/restore, and cross-language test vectors.
-3. Upgrade all consensus and API infrastructure.
-4. Activate the protocol feature through the established governance process.
-5. Allow opt-in `transition` migrations.
-6. Allow `quantum_only` after an observation period.
+| Phase | Activity | Exit evidence |
+| --- | --- | --- |
+| Disabled binaries | Deploy codecs, permission queries and historical readers. Exercise a pre-activation block. | Legacy vectors replay identically; QSA transactions and binding attempts are rejected. |
+| Activated testnet | Exercise legacy, transition, dual-signed finalization and both key policies through actual clients. | Section 20.5 fixtures pass, benchmark budgets are recorded, and a fresh node reproduces the test history. |
+| Mainnet activation | Upgrade validation and dependent services, then activate through protocol governance. | Nodes agree on the activation block and legacy permission state. Existing accounts keep their balances and authorities without a state rewrite. |
+| Opt-in migration | Wallets offer bind, backup verification and dual-signed finalization for eligible permissions. Roll out to relayers only after the Section 12.6 route and signer checks. | Operators demonstrate legacy retirement for the selected permission and reconcile same-height reuse, rotation and irreversible key promotion. |
+
+Pilot cohorts and observation periods govern wallet and operator rollout. Once activated, all validators
+accept the same consensus-valid transitions regardless of cohort. After irreversible activation any change
+to validity requires protocol governance; a client rollout pause cannot revoke previously accepted blocks.
 
 ## 15. Persistence, history, and API behavior
 
@@ -723,39 +676,40 @@ The new state object must be included in:
 - Deep Mind or equivalent deterministic state logging;
 - account/permission query APIs.
 
-Account APIs should return commitment metadata but not imply that a public key is secret:
+The permission query returns a typed result scoped to chain ID, exact block ID and permission.
+Support reads at the irreversible head and identify reversible reads explicitly. Return the ordinary
+authority plus its QSA status. Use an explicit legacy mode with absent QSA fields for an existing
+unbound permission; report an unknown permission or unsupported RPC capability distinctly. Example
+QSA fields (hashes abbreviated):
 
 ```json
 {
   "permission": "alice@active",
+  "chain_id": "...",
+  "block_id": "...",
+  "irreversible": true,
   "mode": "quantum_only",
   "algorithm": "ML-DSA-65",
   "key_policy": "reuse_until_rotation",
+  "generation": "2",
   "epoch": 42,
-  "current_commitment": "...",
+  "current_public_key": "...",
   "last_rotated_at": "..."
 }
 ```
 
-Transaction, block, trace, and history APIs necessarily expose the current public key and signature present in a
-QSA-V1 transaction. APIs must apply response-size and request-rate limits because a single authorization adds more
-than 5 KiB before actions and other transaction overhead.
+Return the algorithm and full canonical key (base64 of exactly 1952 bytes in this JSON representation).
+Compare decoded bytes against the wallet key. Show legacy authorization during transition, distinguish
+owner/recovery/proxy paths, and preserve uint64 values losslessly. Block and trace APIs expose signatures
+and any newly registered keys. Historical queries must identify the branch and block used to resolve a signer.
 
 ## 16. Resource accounting and TPS impact
 
-Approximate quantum authorization payload:
-
-```text
-1952 public key
-+ 3309 signature
-+ 1 or 2 claim commitments, permission, epoch, action, algorithm, and vector framing
----------------------------------------------------------------
-5261 bytes (5.14 KiB) for the key and signature alone, plus claim and framing
-```
-
-At 4,000 transactions per second with one quantum permission each, public-key and signature bytes alone exceed
-20 MiB/s before actions, receipts, P2P framing, and redundancy. QSA-V1 therefore cannot assume that current TPS is
-preserved merely by parallelizing signature verification.
+Per quantum claim, reuse adds 3309 signature bytes; rotation adds 3309 + 1952 = 5261 bytes.
+Both also incur claim and envelope framing. Binding carries 1952 key bytes plus the legacy authorization.
+At 4000 single-claim transactions/s these payloads alone represent about 12.6 MiB/s for reuse or
+20.1 MiB/s for rotation. State grows by 1920 raw bytes per live key relative to a 32-byte handle,
+before metadata, indexes and reversible history. Measure sustained throughput for the actual policy mix.
 
 Required resource controls:
 
@@ -766,15 +720,26 @@ Required resource controls:
 - deadline-aware ML-DSA verification on the chain worker pool;
 - cache only cryptographic success by algorithm, context, message digest and hash of the exact key/signature bytes across P2P relay and block application;
 - for repeated keys, use a bounded per-block cache of parsed/expanded public-key verification state keyed by
-  `(algorithm_id, epoch, commitment, SHA256(public_key))`; every transaction signature must still be verified;
-- separate metrics for decode, commitment hashing, ML-DSA verification, authorization, execution, and state write;
+  `(algorithm_id, SHA256(registered_public_key))`; every distinct transaction signature must still be verified;
+- separate metrics for decode, public key hashing, ML-DSA verification, authorization, execution, and state write;
 - net usage billing for every public-key and signature byte;
 - CPU billing based on measured ML-DSA verification cost with a conservative multiplier.
 
 The main execution thread should receive already verified immutable metadata, but it must repeat or trust only
-consensus-safe cached verification tied to the exact packed transaction digest. Benchmark gates must include
+consensus-safe cached verification tied to the exact signed input, signature and pre-state public key.
+Sibling branches may have the same permission, generation and epoch but different public keys. A cache hit
+on transaction bytes alone is insufficient. Benchmark gates must include
 simple transfers, multi-action transactions, mixed legacy/quantum authorization, block replay, and adversarial
 invalid signatures.
+
+Measure three costs independently: persistent permission RAM (public key, metadata and indexes),
+serialized transaction/receipt bytes (including every key and signature), and verification CPU per
+algorithm. Record actual P2P bytes and cap decompressed work as well. Deduplicate only measurements
+of the same encoded field within one accounting total; a repeated key transmitted in another transaction
+still consumes bytes. Fix consensus verification charges and limits at activation using FLON measurements.
+Cache hits and local elapsed time must not alter those QSA charges. During dual-signed finalization
+account for both credential types. Publish sustained included TPS, block occupancy, propagation latency
+and cold replay rate on named hardware for equal action workloads under legacy, reuse and rotation.
 
 ## 17. Denial-of-service defenses
 
@@ -786,11 +751,11 @@ Validation must reject cheaply before performing ML-DSA verification:
 4. maximum claim count;
 5. known algorithm ID;
 6. permission existence and mode;
-7. epoch and previous commitment equality;
-8. commitment recomputation;
+7. generation and epoch equality;
+8. look up the registered current key and validate the optional successor;
 9. only then ML-DSA verification.
 
-Invalid requests consume subjective peer/API budgets. Nodes should rate-limit repeated invalid commitment or
+Invalid requests consume subjective peer/API budgets. Nodes should rate-limit repeated invalid public key or
 signature submissions without making rejection behavior consensus-dependent.
 
 ## 18. Security analysis
@@ -798,11 +763,11 @@ signature submissions without making rejection behavior consensus-dependent.
 ### 18.1 Threats addressed
 
 - A future quantum attacker cannot use Shor's algorithm against ML-DSA-65 as it can against K1/R1.
-- The next ML-DSA public key is hidden behind a preimage-resistant commitment until use.
+- The current and proposed successor public keys are public by design.
 - Mandatory rotation limits each epoch to one successful authorization. Fresh successor keys are a wallet requirement. Under either policy, a stolen old key
   cannot authorize after the epoch has rotated.
-- Cross-chain, cross-permission, and cross-epoch commitment reuse is prevented by domain separation.
-- Transaction replay is bounded by TAPOS, expiration, transaction ID, epoch, and previous commitment.
+- Signature domain separation binds authorization to the chain, permission, generation and epoch.
+- Transaction replay is bounded by TAPOS, expiration, transaction ID, generation and epoch.
 
 ### 18.2 Residual risks
 
@@ -811,7 +776,7 @@ signature submissions without making rejection behavior consensus-dependent.
   irreversible rotation. This is an explicit security/performance tradeoff selected by the account.
 - Public keys and signatures in accepted or gossiped transactions are observable.
 - ML-DSA implementation bugs, side channels, RNG failures, or supply-chain compromise remain possible.
-- SHA-256 has a quantum preimage security target of approximately 128 bits, not 256 bits.
+- Disclosure of a proposed successor is permanent even when a registration is later rolled back.
 - Legacy accounts and transition-mode permissions remain vulnerable to sufficiently capable quantum attackers.
 - A legacy recovery path lowers the effective security of a quantum-only permission to that recovery path.
 - Large signatures reduce block capacity and increase network, history, and API amplification risks.
@@ -821,7 +786,7 @@ signature submissions without making rejection behavior consensus-dependent.
 - Wallet storage must distinguish current, next, pending, superseded, and recoverable epochs.
 - Wallet storage must persist the permission's lifecycle policy and whether each pending transaction reuses or
   rotates its key.
-- Backups must be atomic across key material and commitment metadata.
+- Backups must be atomic across key material and public key metadata.
 - The wallet must never discard `SK_n` based only on API acceptance or inclusion in a reversible block.
 - Under `rotate_per_transaction`, the wallet must never sign two distinct, simultaneously admissible rotations
   with the same `SK_n`.
@@ -829,10 +794,10 @@ signature submissions without making rejection behavior consensus-dependent.
   new old-key transactions, place the rotation after the intended batch, and retain `SK_n` until irreversibility.
 - Hardware-wallet and remote-signer protocols must stream or safely buffer 1952-byte keys and 3309-byte
   signatures.
-- Signing services must display account, permission, epoch, actions, and next commitment for operator approval.
+- Signing services must display account, permission, epoch, actions, and next public key for operator approval.
 - `get_required_keys` requires a quantum-aware equivalent because ML-DSA public keys cannot be recovered from a
   signature.
-- APIs should expose a preflight call that validates commitment/epoch without changing state.
+- APIs should expose a preflight call that validates public key/epoch without changing state.
 
 ## 20. Test and acceptance plan
 
@@ -840,15 +805,21 @@ signature submissions without making rejection behavior consensus-dependent.
 
 - FIPS 204 ML-DSA-65 known-answer tests.
 - Exact public/private/signature length tests.
-- Cross-language commitment and signature digest vectors.
+- Cross-language public key and signature digest vectors.
 - Malformed and non-canonical encoding corpus.
 - Context and domain-separation mismatch tests.
 
 ### 20.2 Consensus tests
 
+- On sibling forks rotate from the same parent to different full public keys. Verify the same reuse
+  transaction succeeds only on the branch holding its signing key, including with a warm signature cache.
+  Compare the exact registered bytes after pop, snapshot resume and offline replay from genesis.
+- Reject a reuse carrying key bytes and a rotation with an absent, malformed or identical successor.
+  Mutating a well-formed successor after signing must invalidate the current-key signature.
+
 - Repeat one permission across actions, require exactly one lifecycle advance; finalize with rotate verifies
-  against the old commitment. Reject single-signed finalize and rollback all writes on action failure.
-- Replay a transition-era reuse after finalize/reuse and after cancel/rebind with identical initial H.
+  against the old public key. Reject single-signed finalize and rollback all writes on action failure.
+- Replay a transition-era reuse after finalize/reuse and after cancel/rebind with identical initial public key.
   Verify generation mismatch, deletion/recreation, snapshot restore and fork undo.
 - Exercise failed versus successful rotations between same-block reuses, reordered arrivals, duplicate IDs
   and cached signatures applied to changed state. Check legacy parent updates, relinking and inline dispatch.
@@ -869,11 +840,11 @@ signature submissions without making rejection behavior consensus-dependent.
 - `rotate_per_transaction` accepts rotation, advances state exactly once, and rejects reuse.
 - A key consumed by rotation cannot authorize another transaction after that rotation in block order.
 - `reuse_until_rotation` accepts multiple distinct same-key transactions in one block and across blocks without
-  changing epoch or commitment.
+  changing epoch or public key.
 - A same-height batch accepts reuse transactions before its rotation and rejects an old-key transaction ordered
   after the rotation.
-- Competing rotations with different successor commitments cannot both succeed.
-- Wrong account, permission, chain ID, epoch, algorithm, commitment, key, signature, or next commitment fails.
+- Competing rotations with different successor registered keys cannot both succeed.
+- Wrong account, permission, chain ID, epoch, algorithm, public key, key, signature, or next public key fails.
 - Mixed legacy/quantum multi-action transaction.
 - Atomic rotation across multiple permissions.
 - Duplicate and unused proof rejection.
@@ -884,7 +855,7 @@ signature submissions without making rejection behavior consensus-dependent.
 
 - Verification throughput at 1, 2, 4, 8, and 16 worker threads.
 - End-to-end TPS and block-size comparison against K1 transfers.
-- Invalid commitment flood versus invalid signature flood.
+- Invalid public key flood versus invalid signature flood.
 - Maximum-size compressed and uncompressed transactions.
 - P2P multi-peer and HTTP concurrency budget enforcement.
 - History, trace, and RPC response amplification.
@@ -903,17 +874,29 @@ signature submissions without making rejection behavior consensus-dependent.
 - No change to legacy transaction IDs, digests, replay results, or authorization behavior.
 - All consensus implementations reproduce the published vectors.
 - Cold-replay complete blocks from genesis offline with empty caches and no wallet. Compare receipt roots and permission state with live execution, including same-block reuse followed by rotation. Missing key/signature data must prevent full validation; tampering must fail authentication or signature verification.
-- Fork rollback restores the exact prior commitment and epoch.
+- Fork rollback restores the exact prior public key and epoch.
 - Queue and byte budgets remain bounded during hostile load.
 - Wallet recovery is demonstrated from backup at every key lifecycle state.
 - Mainnet activation procedure and rollback boundary are approved before feature activation.
+
+### 20.5 Client and contract compatibility acceptance
+
+Run these checks against the same activated testnet fixture, recording transaction IDs, block IDs,
+receipt outcomes and permission queries before and after each cutover.
+
+| Component | Required acceptance result |
+| --- | --- |
+| Wallet and CLI (fuwal, fucli) | Restore a backup, compare the registered public key, bind, and finalize with both keys. A locked wallet rejects signing. Show the selected permission, key action and successor public key before signing; retire the old key only after irreversibility. A legacy-only client can still submit a legacy transaction for an unmigrated permission and reports unsupported QSA operations explicitly. |
+| SDK, ABI and RPC readers | Round-trip a signature-only reuse and a rotation with the full successor. Compare digest, ID and packed bytes with node fixtures; round-trip the full registered key in permission queries. Exercise unknown variants, old fixed-size buffers and lossless generation/epoch decoding. Two same-height reuse transactions each verify; an old-epoch transaction after rotation fails. |
+| Native multisig and flon.msig | A 2-of-3 native permission retains its threshold and rejects direct QSA migration. An eligible approver can approve through its QSA permission. Exercise a pending proposal across finalization: stale votes drop, unaffected votes count, and a fresh approval restores quorum subject to the delay rules in Section 12.5. Verify the resulting inline actions and balances. |
+| Interop SDK, proxy and relayer | Test a legacy route and a versioned binding end-to-end. Validate the external intent independently of the FLON outer signature; reconcile the deployed ABI and route map. Exercise concurrent reuse, stale binding rejection, nonce replay across two relayers, and a post-cutover rejection of legacy-only outer signing. Confirm the intended destination state change occurs exactly once. |
 
 ## 21. Open decisions requiring approval
 
 1. V1 supports direct 1-of-1 bindings. Which delegated-authority integration fixtures must pass before activation?
 2. Should the required transition stage have a maximum lifetime?
 3. What recovery permission and delay are acceptable without weakening the quantum-only claim?
-4. Should the commitment remain SHA-256 or use SHA3-256/SHAKE256 for a more uniform post-quantum profile?
+4. Which canonical public-key test vectors will be normative across signer and node implementations?
 5. What are the consensus maximum claim count and quantum bytes per transaction/block?
 6. Which reviewed ML-DSA implementation and version will be normative for the first release?
 7. Should signature generation require hedged mode, or merely recommend it?
@@ -930,7 +913,7 @@ No implementation should start until these decisions are resolved and converted 
 This section records sequencing only; it does not authorize code changes.
 
 1. Cryptographic provider abstraction and ML-DSA-65 test vectors.
-2. Canonical commitment and quantum signature digest library.
+2. Canonical public key and quantum signature digest library.
 3. Protocol feature, transaction extension, and signature variant.
 4. Consensus state object, snapshots, undo, and state-history support.
 5. Authorization integration and explicit migration/recovery system operations.
