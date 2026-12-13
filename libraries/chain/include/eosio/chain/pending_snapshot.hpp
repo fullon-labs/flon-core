@@ -14,8 +14,8 @@ class pending_snapshot {
 public:
    using next_t = eosio::chain::next_function<T>;
 
-   pending_snapshot(const chain::block_id_type& block_id, const next_t& next, std::string pending_path, std::string final_path)
-       : block_id(block_id), next(next), pending_path(std::move(pending_path)), final_path(std::move(final_path)) {}
+   pending_snapshot(const chain::block_id_type& block_id, const next_t& next, std::string pending_path, std::string final_path, uint32_t version)
+       : block_id(block_id), next(next), pending_path(std::move(pending_path)), final_path(std::move(final_path)), snapshot_version(version) {}
 
    uint32_t get_height() const {
       return chain::block_header::num_from_id(block_id);
@@ -53,12 +53,13 @@ public:
 
       ilog("Snapshot created at block ${bn} available at ${fn}", ("bn", block_ptr->block_num())("fn", final_path));
 
-      return {block_id, block_ptr->block_num(), block_ptr->timestamp, chain::chain_snapshot_header::current_version, final_path};
+      return {block_id, block_ptr->block_num(), block_ptr->timestamp, snapshot_version, final_path};
    }
 
    chain::block_id_type block_id;
    next_t next;
    std::string pending_path;
    std::string final_path;
+   uint32_t snapshot_version;
 };
 }// namespace eosio::chain

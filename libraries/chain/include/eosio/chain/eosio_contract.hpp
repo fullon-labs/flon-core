@@ -12,6 +12,9 @@ namespace eosio { namespace chain {
     */
    ///@{
    void apply_eosio_newaccount(apply_context&);
+   void apply_eosio_bindqs(apply_context&);
+   void apply_eosio_cancelqs(apply_context&);
+   void apply_eosio_finalizeqs(apply_context&);
    void apply_eosio_updateauth(apply_context&);
    void apply_eosio_deleteauth(apply_context&);
    void apply_eosio_linkauth(apply_context&);

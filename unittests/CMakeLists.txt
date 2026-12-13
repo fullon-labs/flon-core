@@ -86,6 +86,13 @@ add_custom_command(
 ### BUILD UNIT TEST EXECUTABLE ###
 file(GLOB UNIT_TESTS "*.cpp") # find all unit test suites
 add_executable( unit_test ${UNIT_TESTS} protocol_feature_digest_tests.cpp) # build unit tests as one executable
+target_sources(unit_test PRIVATE qsa_test_signer.c)
+set_source_files_properties(qsa_test_signer.c PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/libraries/mldsa-native/mldsa")
+# Fast protocol-specific runner: no application plugins, additional system
+# contract build or unrelated test suites are needed for these fixtures.
+add_executable(qsa_chain_tests EXCLUDE_FROM_ALL main.cpp fork_test_utilities.cpp quantum_authorization_tests.cpp qsa_test_signer.c)
+target_link_libraries(qsa_chain_tests PRIVATE eosio_testing eosio_chain_wrap custom_appbase)
+target_compile_definitions(qsa_chain_tests PRIVATE DISABLE_EOSLIB_SERIALIZE)
 
 target_link_libraries( unit_test eosio_chain_wrap state_history chainbase eosio_testing fc custom_appbase flon_abi transaction_history_plugin ${PLATFORM_SPECIFIC_LIBS} )
 

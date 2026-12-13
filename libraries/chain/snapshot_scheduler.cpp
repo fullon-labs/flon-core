@@ -165,6 +165,8 @@ void snapshot_scheduler::create_snapshot(next_function<snapshot_information> nex
    auto head_id = chain.head().id();
    const auto head_block_num = chain.head().block_num();
    const auto head_block_time = chain.head().block_time();
+   auto version = [&] { return chain.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)
+                                ? chain_snapshot_header::current_version : chain_snapshot_header::pre_quantum_version; };
    const auto& snapshot_path = pending_snapshot<snapshot_information>::get_final_path(head_id, _snapshots_dir);
    const auto& temp_path = pending_snapshot<snapshot_information>::get_temp_path(head_id, _snapshots_dir);
 
@@ -198,7 +200,7 @@ void snapshot_scheduler::create_snapshot(next_function<snapshot_information> nex
                     ("bn", head_block_num)("ec", ec.value())("message", ec.message()));
 
          ilog("Snapshot creation at block ${bn} complete; snapshot placed at ${fn}", ("bn", head_block_num)("fn", snapshot_path));
-         next(snapshot_information{head_id, head_block_num, head_block_time, chain_snapshot_header::current_version, snapshot_path.generic_string()});
+         next(snapshot_information{head_id, head_block_num, head_block_time, version(), snapshot_path.generic_string()});
       }
       CATCH_AND_CALL(next);
       return;
@@ -231,8 +233,8 @@ void snapshot_scheduler::create_snapshot(next_function<snapshot_information> nex
                     ("t", temp_path.generic_string())("p", pending_path.generic_string())
                     ("bn", head_block_num)("ec", ec.value())("message", ec.message()));
          ilog("Snapshot creation at block ${bn} complete; snapshot will be available once block becomes irreversible", ("bn", head_block_num));
-         _pending_snapshot_index.emplace(head_id, next, pending_path.generic_string(), snapshot_path.generic_string());
-         add_pending_snapshot_info(snapshot_information{head_id, head_block_num, head_block_time, chain_snapshot_header::current_version, pending_path.generic_string()});
+         _pending_snapshot_index.emplace(head_id, next, pending_path.generic_string(), snapshot_path.generic_string(), version());
+         add_pending_snapshot_info(snapshot_information{head_id, head_block_num, head_block_time, version(), pending_path.generic_string()});
       }
       CATCH_AND_CALL(next);
    }

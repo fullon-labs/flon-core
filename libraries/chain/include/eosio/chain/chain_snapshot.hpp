@@ -8,10 +8,12 @@ struct chain_snapshot_header {
    /**
     * Version history
     *   8: initial version
+    *   9: adds the mandatory QSA permission section after QSA activation
     */
 
    static constexpr uint32_t minimum_compatible_version = 2;
-   static constexpr uint32_t current_version = 8;
+   static constexpr uint32_t current_version = 9; // permission-bound QSA section
+   static constexpr uint32_t pre_quantum_version = 8;
 
    // TODO: should remove unsupported old versions and the related implements?
    static constexpr uint32_t first_version_with_split_table_sections = 7;

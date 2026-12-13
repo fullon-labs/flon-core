@@ -208,6 +208,7 @@ namespace eosio::chain {
          const packed_transaction&        packed_trx;
          const transaction_id_type&       id;
          std::optional<session>           undo_session;
+         flat_set<permission_level>       verified_qs;
          transaction_trace_ptr            trace;
          fc::time_point                   start;
 

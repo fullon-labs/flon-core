@@ -86,10 +86,13 @@ set(CHAIN_FINALITY_SOURCES
 )
 
 add_library(eosio_rapidjson INTERFACE)
+set_source_files_properties(qsa_verify.c PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../mldsa-native/mldsa")
 target_include_directories(eosio_rapidjson INTERFACE ../rapidjson/include)
 
 ## SORT .cpp by most likely to change / break compile
 add_library( eosio_chain
+             qsa_verify.c
+             quantum_authorization.cpp
              name.cpp
              transaction.cpp
              block.cpp

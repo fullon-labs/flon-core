@@ -1,4 +1,5 @@
 #include <eosio/chain/controller.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/chain/transaction_context.hpp>
 
 #include <eosio/chain/block_log.hpp>
@@ -1347,6 +1348,9 @@ struct controller_impl {
       SET_SYS_APP_HANDLER( deleteauth );
       SET_SYS_APP_HANDLER( linkauth );
       SET_SYS_APP_HANDLER( unlinkauth );
+      SET_SYS_APP_HANDLER( bindqs );
+      SET_SYS_APP_HANDLER( cancelqs );
+      SET_SYS_APP_HANDLER( finalizeqs );
 
       SET_SYS_APP_HANDLER( canceldelay );
    }
@@ -2283,7 +2287,10 @@ struct controller_impl {
       snapshot_written_row_counter row_counter(expected_snapshot_row_count());
 
       snapshot->write_section<chain_snapshot_header>([this]( auto &section ){
-         section.add_row(chain_snapshot_header(), db);
+         chain_snapshot_header header;
+         if (!is_builtin_activated(builtin_protocol_feature_t::quantum_authorization))
+            header.version=chain_snapshot_header::pre_quantum_version;
+         section.add_row(header, db);
       });
 
       snapshot->write_section("eosio::chain::block_state", [&]( auto& section ) {
@@ -2500,7 +2507,7 @@ struct controller_impl {
       else
          read_contract_rows_from_V7plus_snapshot(snapshot, rows_loaded, snapshot_load_ctx);
 
-      authorization.read_from_snapshot(snapshot, rows_loaded, snapshot_load_ctx);
+      authorization.read_from_snapshot(snapshot, rows_loaded, snapshot_load_ctx, header.version >= 9);
       resource_limits.read_from_snapshot(snapshot, rows_loaded, snapshot_load_ctx);
 
       constexpr unsigned max_snapshot_load_threads = 4;
@@ -2514,6 +2521,14 @@ struct controller_impl {
       db.create<database_header_object>([](const auto& header){
          // nothing to do
       });
+
+      const auto qsa_digest=protocol_features.get_builtin_digest(builtin_protocol_feature_t::quantum_authorization);
+      const auto& active=db.get<protocol_state_object>().activated_protocol_features;
+      const bool qsa_active=qsa_digest && std::any_of(active.begin(),active.end(),[&](const auto& f){
+         return f.feature_digest==*qsa_digest;
+      });
+      EOS_ASSERT(qsa_active==(header.version>=9),snapshot_validation_exception,
+                 "Snapshot authorization schema does not match protocol activation");
 
       const auto& gpo = db.get<global_property_object>();
       EOS_ASSERT( gpo.chain_id == chain_id, chain_id_type_exception,
@@ -3100,6 +3115,8 @@ struct controller_impl {
 
             trx_context.delay = fc::seconds(trn.delay_sec);
 
+            flat_set<permission_level> qs_satisfied;
+            if (!trx->implicit()) qs_satisfied = verify_qs_claims(self, db, trx_context, trn);
             if( check_auth ) {
                authorization.check_authorization(
                        trn.actions,
@@ -3108,7 +3125,7 @@ struct controller_impl {
                        trx_context.delay,
                        [&trx_context](){ trx_context.checktime(); },
                        false,
-                       trx->is_dry_run()
+                       trx->is_dry_run(), qs_satisfied
                );
             }
             trx_context.exec();
@@ -5041,16 +5058,23 @@ struct controller_impl {
 
 
    bool skip_auth_check() const {
-      return light_validation_allowed();
+      return light_validation_allowed() && !is_builtin_activated(builtin_protocol_feature_t::quantum_authorization);
    }
 
    bool skip_trx_checks() const {
-      return light_validation_allowed();
+      return skip_auth_check();
    }
 
    bool skip_db_sessions( controller::block_status bs ) const {
       bool consider_skipping = bs == controller::block_status::irreversible;
+      if (!consider_skipping) return false;
+      // Use undo sessions from genesis when replaying a QSA-capable network.
+      // Switching this optimization mid-replay would leave the database's
+      // revision behind the head at the activation boundary.
+      const auto& features=protocol_features.get_protocol_feature_set();
+      auto digest=features.get_builtin_digest(builtin_protocol_feature_t::quantum_authorization);
       return consider_skipping
+         && !(digest && features.get_protocol_feature(*digest).enabled)
          && !conf.disable_replay_opts
          && !in_trx_requiring_checks;
    }
@@ -5898,6 +5922,8 @@ bool controller::should_terminate() const {
 
 const apply_handler* controller::find_apply_handler( account_name receiver, account_name scope, action_name act ) const
 {
+   if (scope==chain::config::system_account_name && (act=="bindqs"_n || act=="finalizeqs"_n || act=="cancelqs"_n) &&
+       !is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) return nullptr;
    auto native_handler_scope = my->apply_handlers.find( receiver );
    if( native_handler_scope != my->apply_handlers.end() ) {
       auto handler = native_handler_scope->second.find( make_pair( scope, act ) );

@@ -6,7 +6,7 @@ content_title: Quantum-Safe Authorization V1 Detailed Design
 
 | Item | Value |
 | --- | --- |
-| Status | Draft for review; no implementation is authorized by this document |
+| Status | Development implementation; feature disabled by default, not approved for mainnet |
 | Target branch | `quantum-safe-feature` |
 | Algorithm | ML-DSA-65, FIPS 204 |
 | Public key | Exactly 1952 bytes |
@@ -96,11 +96,24 @@ Existing K1/R1 permissions pass through transition mode during migration. This m
 - Hiding a public key after the transaction that reveals it is published.
 - Automatically converting complex legacy authorities with multiple keys, accounts, or waits.
 - Quantum authorization for delayed, deferred, generated, or implicit transactions in V1.
-- Implementing code as part of this design phase.
+- Mainnet activation as part of development or testing.
 
 ## 4. Cryptographic profile
 
 QSA-V1 uses ML-DSA-65 as specified by FIPS 204.
+
+The development branch pins the portable C implementation
+[mldsa-native v2.1.0](https://github.com/pq-code-package/mldsa-native/tree/c9999d77599a9f0f0281ad745ad59a83f177b22c)
+by gitlink. Initialize it with `git submodule update --init libraries/mldsa-native`.
+The node builds only the ML-DSA-65 verifier, with FLON-prefixed symbols and no
+OpenSSL linkage. OpenSSL 3.5+ is an independent test signer, not a consensus
+dependency. No mainnet activation or production readiness is implied.
+
+Development checks: `tests/qsa_provider_test.py` uses OpenSSL in a separate
+process. With `BUILD_TESTS=ON`, build and run the `qsa_chain_tests` target
+for direct dual-signature cutover, both key policies, sibling-branch switching
+and cold replay of the irreversible block log. The test overrides the feature
+restriction only in temporary test chains.
 
 | Material | Normative size |
 | --- | ---: |
@@ -951,7 +964,7 @@ receipt outcomes and permission queries before and after each cutover.
 3. What recovery permission and delay are acceptable without weakening the quantum-only claim?
 4. Which canonical public-key test vectors will be normative across signer and node implementations?
 5. What are the consensus maximum claim count and quantum bytes per transaction/block?
-6. Which reviewed ML-DSA implementation and version will be normative for the first release?
+6. Verify the pinned provider against published independent vectors and review it before release.
 7. Should signature generation require hedged mode, or merely recommend it?
 8. Are producer and finalizer signatures explicitly out of scope for the first activation?
 9. What API representation and string prefix identify ML-DSA keys and signatures?
@@ -959,11 +972,11 @@ receipt outcomes and permission queries before and after each cutover.
 11. Should `rotate_per_transaction` be the mandatory default for every new quantum binding?
 12. Which parent or recovery authority may change `key_policy`, and must weakening the policy have a delay?
 
-No implementation should start until these decisions are resolved and converted into consensus test vectors.
+Resolve outstanding decisions and convert them into consensus test vectors before activation.
 
-## 22. Future implementation work breakdown
+## 22. Implementation and release work breakdown
 
-This section records sequencing only; it does not authorize code changes.
+The implementation sequence below is not an activation checklist. Release requires the acceptance gates above.
 
 1. Cryptographic provider abstraction and ML-DSA-65 test vectors.
 2. Canonical public key and quantum signature digest library.

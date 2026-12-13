@@ -628,6 +628,12 @@ namespace impl {
          add(mvo, "actions", trx.actions, resolver, ctx);
 
          // process contents of block.transaction_extensions
+         if (trx.transaction_extensions.size()==1 && trx.transaction_extensions[0].first==eosio::chain::qs_extension_id) {
+            // Preserve the exact signed QSA bytes for JSON clients and history.
+            mvo("transaction_extensions",trx.transaction_extensions);
+            out(name,std::move(mvo));
+            return;
+         }
          auto exts = trx.validate_and_extract_extensions();
          if (auto it = exts.find(deferred_transaction_generation_context::extension_id()); it != exts.end()) {
             const auto& deferred_transaction_generation = std::get<deferred_transaction_generation_context>(it->second);

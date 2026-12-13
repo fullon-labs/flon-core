@@ -400,6 +400,16 @@ Enables new `get_last_irreversible_block_num` intrinsic which returns the last i
 */
             {}
          } )
+         ( builtin_protocol_feature_t::quantum_authorization, builtin_protocol_feature_spec{
+            "QUANTUM_SAFE_AUTHORIZATION_V1",
+            fc::variant("fd12f531d3701ba5f0708b46380293c94188556bf0060ebe287f5434070b6374").as<digest_type>(),
+/*
+Builtin protocol feature: QUANTUM_SAFE_AUTHORIZATION_V1
+
+Permission-bound ML-DSA-65 authorization with dual-signature cutover, reuse and rotation.
+*/
+            {builtin_protocol_feature_t::preactivate_feature}, {time_point{}, true, false}
+         } )
    ;
 
 

@@ -14,6 +14,9 @@ namespace fc { namespace crypto {
       size_t operator()(const webauthn::signature& sig) const {
          return sig.get_hash();
       }
+      size_t operator()(const quantum_signature& sig) const {
+         return std::hash<std::string_view>{}({reinterpret_cast<const char*>(sig.bytes.data()),sig.bytes.size()}) ^ sig.index;
+      }
    };
 
    static signature::storage_type sig_parse_base58(const std::string& base58str)
@@ -27,6 +30,8 @@ namespace fc { namespace crypto {
       FC_ASSERT(prefix == prefix_str, "Signature Key has invalid prefix: ${str}", ("str", base58str)("prefix_str", prefix_str));
 
       auto data_str = base58str.substr(pivot + 1);
+      if (data_str.starts_with("MLDSA65_"))
+         FC_ASSERT(data_str.size() <= 8 + 4530, "oversize ML-DSA-65 signature string");
       FC_ASSERT(!data_str.empty(), "Signature has no data: ${str}", ("str", base58str));
       return base58_str_parser<signature::storage_type, config::signature_prefix>::apply(data_str);
    } FC_RETHROW_EXCEPTIONS( warn, "error parsing signature", ("str", base58str ) ) }
@@ -43,6 +48,7 @@ namespace fc { namespace crypto {
    template<class... Ts> overloaded(Ts...) -> overloaded<Ts...>;
 
    size_t signature::variable_size() const {
+      if (quantum()) return 3311;
       return std::visit(overloaded {
          [&](const auto& k1r1) {
             return static_cast<size_t>(0);

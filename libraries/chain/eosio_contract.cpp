@@ -254,6 +254,9 @@ void apply_eosio_updateauth(apply_context& context) {
    EOS_ASSERT( !context.trx_context.is_read_only(), action_validate_exception, "updateauth not allowed in read-only transaction" );
 
    auto update = context.get_action().data_as<updateauth>();
+   EOS_ASSERT(!context.control.get_authorization_manager().quantum_only({update.account,update.parent}) ||
+              context.trx_context.verified_qs.count({update.account,update.parent}),
+              unsatisfied_authorization,"Quantum parent consent required");
    context.require_authorization(update.account); // only here to mark the single authority on this action as used
 
    auto& authorization = context.control.get_mutable_authorization_manager();
@@ -366,6 +369,15 @@ void apply_eosio_linkauth(apply_context& context) {
    EOS_ASSERT( !context.trx_context.is_read_only(), action_validate_exception, "linkauth not allowed in read-only transaction" );
 
    auto requirement = context.get_action().data_as<linkauth>();
+   if(context.control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) {
+      const auto& am=context.control.get_authorization_manager();
+      auto previous=am.lookup_minimum_permission(requirement.account,requirement.code,requirement.type);
+      for(auto name : {previous.value_or(permission_name{}),requirement.requirement}) {
+         permission_level p{requirement.account,name};
+         EOS_ASSERT(!am.quantum_only(p) || context.trx_context.verified_qs.count(p),
+                    unsatisfied_authorization,"Quantum permission consent required to change link");
+      }
+   }
    try {
       EOS_ASSERT(!requirement.requirement.empty(), action_validate_exception, "Required permission cannot be empty");
 
@@ -429,6 +441,13 @@ void apply_eosio_unlinkauth(apply_context& context) {
 
    auto& db = context.db;
    auto unlink = context.get_action().data_as<unlinkauth>();
+   if(context.control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) {
+      const auto& am=context.control.get_authorization_manager();
+      auto previous=am.lookup_minimum_permission(unlink.account,unlink.code,unlink.type);
+      permission_level p{unlink.account,previous.value_or(permission_name{})};
+      EOS_ASSERT(!am.quantum_only(p) || context.trx_context.verified_qs.count(p),
+                 unsatisfied_authorization,"Quantum permission consent required to remove link");
+   }
 
    context.require_authorization(unlink.account); // only here to mark the single authority on this action as used
 

@@ -88,6 +88,7 @@ struct permission {
    name                                       parent;
    authority                                  required_auth;
    std::optional<std::vector<linked_action>>  linked_actions;
+   std::optional<fc::variant>                 quantum_authorization;
 };
 
 
@@ -1048,7 +1049,7 @@ private:
 } // namespace eosio
 
 FC_REFLECT( eosio::chain_apis::linked_action, (account)(action) )
-FC_REFLECT( eosio::chain_apis::permission, (perm_name)(parent)(required_auth)(linked_actions) )
+FC_REFLECT( eosio::chain_apis::permission, (perm_name)(parent)(required_auth)(linked_actions)(quantum_authorization) )
 FC_REFLECT(eosio::chain_apis::empty, )
 FC_REFLECT(eosio::chain_apis::read_only::get_info_results,
            (server_version)(server_version_string)(server_full_version_string)(chain_id)

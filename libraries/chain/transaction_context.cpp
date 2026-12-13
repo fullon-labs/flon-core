@@ -1,6 +1,7 @@
 #include <eosio/chain/apply_context.hpp>
 #include <eosio/chain/account_object.hpp>
 #include <eosio/chain/transaction_context.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/chain/authorization_manager.hpp>
 #include <eosio/chain/exceptions.hpp>
 #include <eosio/chain/resource_limits.hpp>
@@ -298,12 +299,19 @@ namespace eosio::chain {
       #endif//ENABLE_DEFERRED_TRANSACTION
 
       if( trx.transaction_extensions.size() > 0 ) {
-         disallow_transaction_extensions( "no transaction extensions supported yet for input transactions" );
+         if (!control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization) ||
+             trx.transaction_extensions.size() != 1 || trx.transaction_extensions.front().first != qs_extension_id)
+            disallow_transaction_extensions( "unsupported input transaction extension" );
       }
 
       const auto& cfg = control.get_global_properties().configuration;
 
-      uint64_t discounted_size_for_pruned_data = packed_trx_prunable_size;
+      // QSA signature bytes are recorded for replay and charged at full NET.
+      uint64_t full_rate_signatures = 0;
+      for (const auto& sig : packed_trx.get_signatures())
+         if (sig.quantum()) full_rate_signatures += fc::raw::pack_size(sig);
+      EOS_ASSERT(full_rate_signatures <= packed_trx_prunable_size,transaction_exception,"invalid signature size");
+      uint64_t discounted_size_for_pruned_data = packed_trx_prunable_size - full_rate_signatures;
       if( cfg.context_free_discount_net_usage_den > 0
           && cfg.context_free_discount_net_usage_num < cfg.context_free_discount_net_usage_den )
       {
@@ -319,6 +327,7 @@ namespace eosio::chain {
       initial_net_usage += packed_trx_unprunable_size;
       calc_utils::verify_add(initial_net_usage, discounted_size_for_pruned_data, "initial_net_usage and discounted_size_for_pruned_data");
       initial_net_usage += discounted_size_for_pruned_data;
+      initial_net_usage += full_rate_signatures;
 
       #ifdef ENABLE_DEFERRED_TRANSACTION
       if( trx.delay_sec.value > 0 ) {
@@ -349,6 +358,13 @@ namespace eosio::chain {
    void transaction_context::init_for_deferred_trx( fc::time_point p )
    {
       const transaction& trx = packed_trx.get_transaction();
+      if(control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) {
+         const auto& am=control.get_authorization_manager();
+         for(const auto& a:trx.actions) for(const auto& level:a.authorization) {
+            am.check_quantum_minimum(level,a.account,a.name);
+            EOS_ASSERT(!am.quantum_only(level),unsatisfied_authorization,"Quantum authorization cannot be deferred");
+         }
+      }
       if( (trx.expiration.sec_since_epoch() != 0) && (trx.transaction_extensions.size() > 0) ) {
          disallow_transaction_extensions( "no transaction extensions supported yet for deferred transactions" );
       }

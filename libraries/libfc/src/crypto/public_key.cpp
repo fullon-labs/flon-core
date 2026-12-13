@@ -14,6 +14,9 @@ namespace fc { namespace crypto {
       public_key::storage_type operator()(const SignatureType& s) const {
          return public_key::storage_type(s.recover(_digest, _check_canonical));
       }
+      public_key::storage_type operator()(const quantum_signature&) const {
+         FC_THROW_EXCEPTION(fc::assert_exception, "ML-DSA public keys cannot be recovered");
+      }
 
       const sha256& _digest;
       bool _check_canonical;

@@ -1,4 +1,5 @@
 #include <eosio/chain/authorization_manager.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/chain/exceptions.hpp>
 #include <eosio/chain/permission_object.hpp>
 #include <eosio/chain/permission_link_object.hpp>
@@ -20,7 +21,7 @@ namespace eosio { namespace chain {
    using authorization_index_set = index_set<
       permission_index,
       permission_usage_index,
-      permission_link_index
+      permission_link_index, quantum_permission_index
    >;
 
    authorization_manager::authorization_manager(controller& c, database& d)
@@ -109,6 +110,8 @@ namespace eosio { namespace chain {
    void authorization_manager::add_to_snapshot( const snapshot_writer_ptr& snapshot, snapshot_written_row_counter& row_counter ) const {
       authorization_index_set::walk_indices([this, &snapshot, &row_counter]( auto utils ){
          using section_t = typename decltype(utils)::index_t::value_type;
+         if constexpr (std::is_same_v<section_t,quantum_permission_object>)
+            if (!_control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) return;
 
          // skip the permission_usage_index as its inlined with permission_index
          if (std::is_same<section_t, permission_usage_object>::value) {
@@ -124,9 +127,10 @@ namespace eosio { namespace chain {
       });
    }
 
-   void authorization_manager::read_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& read_row_count, boost::asio::io_context& ctx ) {
-      authorization_index_set::walk_indices_via_post(ctx, [this, &snapshot, &read_row_count]( auto utils ){
+   void authorization_manager::read_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& read_row_count, boost::asio::io_context& ctx, bool has_qs ) {
+      authorization_index_set::walk_indices_via_post(ctx, [this, &snapshot, &read_row_count, has_qs]( auto utils ){
          using section_t = typename decltype(utils)::index_t::value_type;
+         if constexpr (std::is_same_v<section_t,quantum_permission_object>) if (!has_qs) return;
 
          // skip the permission_usage_index as its inlined with permission_index
          if (std::is_same<section_t, permission_usage_object>::value) {
@@ -218,6 +222,8 @@ namespace eosio { namespace chain {
    }
 
    void authorization_manager::modify_permission( const permission_object& permission, const authority& auth, bool is_trx_transient ) {
+      auto q = _db.find<quantum_permission_object,by_qs_level>(permission_level{permission.owner,permission.name});
+      EOS_ASSERT(!q || !q->mode, action_validate_exception, "Cannot replace a bound authority");
       for(const key_weight& k: auth.keys)
          EOS_ASSERT(k.key.which() < _db.get<protocol_state_object>().num_supported_key_types, unactivated_key_type,
            "Unactivated key type used when modifying permission");
@@ -240,6 +246,8 @@ namespace eosio { namespace chain {
    }
 
    void authorization_manager::remove_permission( const permission_object& permission, bool is_trx_transient ) {
+      auto q = _db.find<quantum_permission_object,by_qs_level>(permission_level{permission.owner,permission.name});
+      EOS_ASSERT(!q || !q->mode, action_validate_exception, "Cannot delete a bound authority");
       const auto& index = _db.template get_index<permission_index, by_parent>();
       auto range = index.equal_range(permission.id);
       EOS_ASSERT( range.first == range.second, action_validate_exception,
@@ -477,6 +485,24 @@ namespace eosio { namespace chain {
 
    void noop_checktime() {}
 
+   bool authorization_manager::quantum_only(const permission_level& p) const {
+      auto q=_db.find<quantum_permission_object,by_qs_level>(p);
+      return q && q->mode==2;
+   }
+   const shared_authority* authorization_manager::legacy_authority(const permission_level& p) const {
+      auto po=find_permission(p);
+      if (!po) return nullptr;
+      return _control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization) && quantum_only(p) ? nullptr : &po->auth;
+   }
+   void authorization_manager::check_quantum_minimum(const permission_level& p,account_name code,action_name type) const {
+      if(!_control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) return;
+      if(code==config::system_account_name && (type=="updateauth"_n || type=="deleteauth"_n || type=="linkauth"_n ||
+         type=="unlinkauth"_n || type=="canceldelay"_n || type=="bindqs"_n || type=="finalizeqs"_n || type=="cancelqs"_n)) return;
+      auto minimum=lookup_minimum_permission(p.actor,code,type);
+      EOS_ASSERT(!minimum || p.permission==*minimum || !quantum_only({p.actor,*minimum}),
+                 unsatisfied_authorization,"Quantum-only minimum permission must authorize directly");
+   }
+
    std::function<void()> authorization_manager::_noop_checktime{&noop_checktime};
 
    void
@@ -497,10 +523,7 @@ namespace eosio { namespace chain {
       auto effective_provided_delay =  (provided_delay >= delay_max_limit) ? fc::microseconds::maximum() : provided_delay;
 
       auto checker = make_auth_checker( [&](const permission_level& p) -> const shared_authority* {
-                                          if(const permission_object* po = find_permission(p))
-                                             return &po->auth;
-                                          else
-                                             return nullptr;
+                                          return legacy_authority(p);
                                         },
                                         _control.get_global_properties().configuration.max_authority_depth,
                                         provided_keys,
@@ -530,6 +553,9 @@ namespace eosio { namespace chain {
             } else if( act.name ==  canceldelay::get_name() ) {
                delay = std::max( delay, check_canceldelay_authorization(act.data_as<canceldelay>(), act.authorization) );
             #endif//ENABLE_DEFERRED_TRANSACTION
+            } else if (_control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization) &&
+                       (act.name=="bindqs"_n || act.name=="cancelqs"_n || act.name=="finalizeqs"_n)) {
+               // Native handlers require an exact target and an isolated top-level action.
             } else {
                special_case = false;
             }
@@ -538,6 +564,7 @@ namespace eosio { namespace chain {
          for( const auto& declared_auth : act.authorization ) {
 
             checktime();
+            check_quantum_minimum(declared_auth,act.account,act.name);
 
             if( !special_case ) {
                auto min_permission_name = lookup_minimum_permission(declared_auth.actor, act.account, act.name);
@@ -605,10 +632,7 @@ namespace eosio { namespace chain {
       auto delay_max_limit = fc::seconds( _control.get_global_properties().configuration.max_transaction_delay );
 
       auto checker = make_auth_checker( [&](const permission_level& p) -> const shared_authority* {
-                                          if(const permission_object* po = find_permission(p))
-                                             return &po->auth;
-                                          else
-                                             return nullptr;
+                                          return legacy_authority(p);
                                         },
                                         _control.get_global_properties().configuration.max_authority_depth,
                                         provided_keys,
@@ -641,10 +665,7 @@ namespace eosio { namespace chain {
                                                                      )const
    {
       auto checker = make_auth_checker( [&](const permission_level& p) -> const shared_authority* {
-                                          if(const permission_object* po = find_permission(p))
-                                             return &po->auth;
-                                          else
-                                             return nullptr;
+                                          return legacy_authority(p);
                                         },
                                         _control.get_global_properties().configuration.max_authority_depth,
                                         candidate_keys,

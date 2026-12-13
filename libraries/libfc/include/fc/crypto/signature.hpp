@@ -12,14 +12,39 @@ namespace fc { namespace crypto {
       constexpr const char* signature_prefix[] = {
          "K1",
          "R1",
-         "WA"
+         "WA", "MLDSA65"
       };
+   };
+
+   // Heap storage avoids inflating every legacy signature by 3.3 KiB. No
+   // variable-length wire field: u16 claim index followed by exactly 3309 bytes.
+   struct quantum_signature {
+      using data_type = quantum_signature;
+      uint16_t index = 0;
+      std::vector<uint8_t> bytes;
+      const auto& serialize() const { return *this; }
+      bool operator==(const quantum_signature&) const = default;
+      bool operator<(const quantum_signature& o) const { return std::tie(index,bytes)<std::tie(o.index,o.bytes); }
+      template<class S> friend S& operator<<(S& s, const quantum_signature& q) {
+         FC_ASSERT(q.bytes.size()==3309);
+         fc::raw::pack(s,q.index);
+         s.write(reinterpret_cast<const char*>(q.bytes.data()),3309);
+         return s;
+      }
+      template<class S> friend S& operator>>(S& s, quantum_signature& q) {
+         fc::raw::unpack(s,q.index);
+         q.bytes.resize(3309);
+         s.read(reinterpret_cast<char*>(q.bytes.data()),3309);
+         return s;
+      }
    };
 
    class signature
    {
       public:
-         using storage_type = std::variant<ecc::signature_shim, r1::signature_shim, webauthn::signature>;
+         using storage_type = std::variant<ecc::signature_shim, r1::signature_shim, webauthn::signature, quantum_signature>;
+         explicit signature(quantum_signature q): _storage(std::move(q)) { FC_ASSERT(quantum()->bytes.size()==3309); }
+         const quantum_signature* quantum() const { return std::get_if<quantum_signature>(&_storage); }
 
          signature() = default;
          signature( signature&& ) = default;
@@ -69,3 +94,4 @@ namespace std {
 } // std
 
 FC_REFLECT(fc::crypto::signature, (_storage) )
+FC_REFLECT_TYPENAME(fc::crypto::quantum_signature)

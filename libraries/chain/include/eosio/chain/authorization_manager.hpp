@@ -26,7 +26,7 @@ namespace eosio { namespace chain {
          void initialize_database();
          size_t expected_snapshot_row_count() const;
          void add_to_snapshot( const snapshot_writer_ptr& snapshot, snapshot_written_row_counter& row_counter ) const;
-         void read_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& row_counter, boost::asio::io_context& ctx );
+         void read_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& row_counter, boost::asio::io_context& ctx, bool has_qs );
 
          const permission_object& create_permission( account_name account,
                                                      permission_name name,
@@ -54,6 +54,9 @@ namespace eosio { namespace chain {
 
          const permission_object*  find_permission( const permission_level& level )const;
          const permission_object&  get_permission( const permission_level& level )const;
+         bool quantum_only(const permission_level&) const;
+         // For inline and link changes, disallow substituting a legacy ancestor.
+         void check_quantum_minimum(const permission_level&, account_name, action_name) const;
 
          /**
           * @brief Find the lowest authority level required for @ref authorizer_account to authorize a message of the
@@ -119,6 +122,7 @@ namespace eosio { namespace chain {
          static std::function<void()> _noop_checktime;
 
       private:
+         const shared_authority* legacy_authority(const permission_level&) const;
          const controller&    _control;
          chainbase::database& _db;
 

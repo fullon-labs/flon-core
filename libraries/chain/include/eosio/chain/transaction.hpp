@@ -4,6 +4,7 @@
 #include <numeric>
 
 namespace eosio { namespace chain {
+   inline constexpr uint16_t qs_extension_id = 1;
 
    struct deferred_transaction_generation_context : fc::reflect_init {
       static constexpr uint16_t extension_id() { return 0; }

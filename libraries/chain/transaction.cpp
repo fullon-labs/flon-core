@@ -67,6 +67,7 @@ fc::microseconds transaction::get_signature_keys( const vector<signature_type>& 
       const digest_type digest = sig_digest(chain_id, cfd);
 
       for(const signature_type& sig : signatures) {
+         if (sig.quantum()) continue; // verified using branch-local state in controller
          auto now = fc::time_point::now();
          EOS_ASSERT( now < deadline, tx_cpu_usage_exceeded, "transaction signature verification executed for too long ${time}us",
                      ("time", now - start)("now", now)("deadline", deadline)("start", start) );
@@ -154,7 +155,10 @@ size_t packed_transaction::get_estimated_size()const {
    // transaction is stored packed (only transaction minus signed_transaction members) and unpacked (signed_transaction),
    // double packed size, packed cfd size, and signature size to account for signed_transaction unpacked_trx size
    return sizeof(*this) +
-          (signatures.size() * sizeof( signature_type )) * 2 +
+          (signatures.size() * sizeof( signature_type ) +
+           std::accumulate(signatures.begin(), signatures.end(), size_t{}, [](size_t n,const auto& s) {
+              return n + (s.quantum() ? s.quantum()->bytes.size() : 0);
+           })) * 2 +
           packed_context_free_data.size() * 2 +
           packed_trx.size() * 2;
 }

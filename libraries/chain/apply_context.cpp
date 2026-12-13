@@ -95,7 +95,12 @@ void apply_context::exec_one()
                (*native)( *this );
             }
 
-            if( ( receiver_account->code_hash != digest_type() ) &&
+            // These lifecycle operations are fully implemented in consensus.
+            // An installed legacy system ABI/dispatcher need not recognize them.
+            bool native_qs = native && receiver == config::system_account_name &&
+                             act->account == receiver && (act->name=="bindqs"_n ||
+                             act->name=="cancelqs"_n || act->name=="finalizeqs"_n);
+            if( !native_qs && ( receiver_account->code_hash != digest_type() ) &&
                   (  !( act->account == config::system_account_name
                         && act->name == "setcode"_n
                         && receiver == config::system_account_name )
@@ -342,6 +347,13 @@ void apply_context::execute_inline( action&& a ) {
    }
 
    for( const auto& auth : a.authorization ) {
+      if (control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) {
+         const auto& am=control.get_authorization_manager();
+         am.check_quantum_minimum(auth,a.account,a.name);
+         EOS_ASSERT(!am.quantum_only(auth) || (trx_context.verified_qs.count(auth) &&
+                    std::find(act->authorization.begin(),act->authorization.end(),auth)!=act->authorization.end()),
+                    unsatisfied_authorization,"Inline quantum permission requires transaction consent");
+      }
       auto* actor = control.db().find<account_object, by_name>(auth.actor);
       EOS_ASSERT( actor != nullptr, action_validate_exception,
                   "inline action's authorizing actor ${account} does not exist", ("account", auth.actor) );

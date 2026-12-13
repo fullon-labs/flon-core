@@ -1,4 +1,6 @@
 #include <eosio/chain_plugin/chain_plugin.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
+#include <fc/crypto/base64.hpp>
 #include <eosio/chain_plugin/trx_retry_db.hpp>
 #include <eosio/chain_plugin/tracked_votes.hpp>
 #include <eosio/chain/block_log.hpp>
@@ -2527,6 +2529,15 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
       auto linked_actions = get_linked_actions(perm->name);
 
       result.permissions.push_back( permission{ perm->name, parent, perm->auth.to_authority(), std::move(linked_actions)} );
+      if (auto q=d.find<quantum_permission_object,by_qs_level>(permission_level{perm->owner,perm->name})) {
+         fc::mutable_variant_object v;
+         v("mode",q->mode==2?"quantum_only":q->mode==1?"transition":"legacy")
+          ("generation",std::to_string(q->generation));
+         if(q->mode) v("algorithm","ML-DSA-65")("epoch",std::to_string(q->epoch))
+                      ("key_policy",q->policy?"reuse_until_rotation":"rotate_per_transaction")
+                      ("current_public_key",fc::base64_encode(reinterpret_cast<const char*>(q->key.data()),q->key.size()));
+         result.permissions.back().quantum_authorization=fc::variant(v);
+      }
       ++perm;
    }
 
