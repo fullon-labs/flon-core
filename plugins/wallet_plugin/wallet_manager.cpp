@@ -1,4 +1,5 @@
 #include <eosio/chain/application.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/wallet_plugin/wallet_manager.hpp>
 #include <eosio/wallet_plugin/wallet.hpp>
 #include <eosio/wallet_plugin/se_wallet.hpp>
@@ -246,6 +247,35 @@ wallet_manager::sign_transaction(const chain::signed_transaction& txn, const fla
    }
 
    return stxn;
+}
+
+chain::signed_transaction wallet_manager::sign_quantum_transaction(const chain::signed_transaction& tx,
+      const string& pk, const chain::chain_id_type& id) {
+   check_timeout();
+   FC_ASSERT(tx.transaction_extensions.size() == 1 && tx.transaction_extensions.front().first == chain::qs_extension_id);
+   const auto& bytes = tx.transaction_extensions.front().second;
+   fc::datastream<const char*> stream(bytes.data(), bytes.size());
+   fc::unsigned_int count;
+   fc::raw::unpack(stream, count);
+   FC_ASSERT(count.value == 1, "Wallet expects one quantum permission");
+   chain::qs_claim claim;
+   fc::raw::unpack(stream, claim);
+   FC_ASSERT(!stream.remaining() && fc::raw::pack(std::vector{claim}) == bytes);
+   FC_ASSERT(claim.algorithm == 1 && claim.action <= 1 && bool(claim.next) == bool(claim.action));
+   FC_ASSERT(std::any_of(tx.actions.begin(), tx.actions.end(), [&](const auto& a) {
+      return std::find(a.authorization.begin(), a.authorization.end(), claim.level) != a.authorization.end();
+   }), "Claim permission not declared");
+   for (const auto& sig : tx.signatures) FC_ASSERT(!sig.quantum(), "Already quantum signed");
+   auto digest = chain::qs_digest(tx.sig_digest(id, tx.context_free_data), claim);
+   for (const auto& entry : wallets) {
+      auto soft = dynamic_cast<soft_wallet*>(entry.second.get());
+      if (soft) if (auto sig = soft->try_sign_quantum(digest, pk)) {
+         auto result = tx;
+         result.signatures.push_back(std::move(*sig));
+         return result;
+      }
+   }
+   EOS_THROW(chain::wallet_missing_pub_key_exception, "Quantum key not found in unlocked software wallets");
 }
 
 chain::signature_type

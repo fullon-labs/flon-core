@@ -50,6 +50,9 @@ public:
                                              const chain::chain_id_type& id);
 
 
+   chain::signed_transaction sign_quantum_transaction(const chain::signed_transaction&, const string&,
+                                                      const chain::chain_id_type&);
+
    /// Sign digest with the private keys specified via their public keys.
    /// @param digest the digest to sign.
    /// @param key the public key of the corresponding private key to sign the digest with

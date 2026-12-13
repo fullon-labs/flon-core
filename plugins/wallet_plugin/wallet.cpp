@@ -13,6 +13,13 @@
 #include <fc/git_revision.hpp>
 #include <fc/io/json.hpp>
 #include <fc/crypto/aes.hpp>
+#include <fc/crypto/base64.hpp>
+#include <fc/scoped_exit.hpp>
+#include <openssl/rand.h>
+#include <openssl/mem.h>
+
+extern "C" int flon_wallet_expand(uint8_t*, uint8_t*, const uint8_t*);
+extern "C" int flon_wallet_sign(uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*);
 #include <fc/crypto/hex.hpp>
 
 #include <boost/range/adaptor/map.hpp>
@@ -28,6 +35,20 @@
 namespace eosio { namespace wallet {
 
 namespace detail {
+
+using seed_type = std::array<uint8_t, 32>;
+using seeds = std::map<string, seed_type>;
+static const auto qs_wallet_marker = fc::sha512::hash(std::string("FLON encrypted wallet ML-DSA v1"));
+
+template<size_t N> struct secret {
+   std::array<uint8_t,N> bytes{};
+   ~secret() { OPENSSL_cleanse(bytes.data(), N); }
+};
+
+static void clear_seeds(seeds& values) {
+   for (auto& entry : values) OPENSSL_cleanse(entry.second.data(), entry.second.size());
+   values.clear();
+}
 
 private_key_type derive_private_key( const std::string& prefix_string,
                                          int sequence_number )
@@ -60,17 +81,46 @@ public:
    }
 
    virtual ~soft_wallet_impl()
-   {}
+   { clear_seeds(_seeds); }
+
+   void decrypt(const fc::sha512& pw, bool install) {
+      auto bytes = fc::aes_decrypt(pw, _wallet.cipher_keys);
+      auto wipe = fc::make_scoped_exit([&]{ OPENSSL_cleanse(bytes.data(), bytes.size()); });
+      fc::datastream<const char*> stream(bytes.data(), bytes.size());
+      fc::sha512 first;
+      fc::raw::unpack(stream, first);
+      bool extended = first == qs_wallet_marker;
+      if (extended) fc::raw::unpack(stream, first);
+      FC_ASSERT(first == pw);
+      if (!install) return;
+      decltype(_keys) keys;
+      seeds loaded;
+      auto cleanup = fc::make_scoped_exit([&]{ clear_seeds(loaded); });
+      fc::raw::unpack(stream, keys);
+      if (extended) fc::raw::unpack(stream, loaded);
+      FC_ASSERT(!stream.remaining());
+      _keys.swap(keys);
+      _seeds.swap(loaded);
+      _checksum = pw;
+   }
 
    void encrypt_keys()
    {
       if( !is_locked() )
       {
-         plain_keys data;
-         data.keys = _keys;
-         data.checksum = _checksum;
-         auto plain_txt = fc::raw::pack(data);
-         _wallet.cipher_keys = fc::aes_encrypt( data.checksum, plain_txt );
+         auto write = [&](auto& out) {
+            if (!_seeds.empty()) fc::raw::pack(out, qs_wallet_marker);
+            fc::raw::pack(out, _checksum);
+            fc::raw::pack(out, _keys);
+            if (!_seeds.empty()) fc::raw::pack(out, _seeds);
+         };
+         fc::datastream<size_t> size;
+         write(size);
+         vector<char> plain(size.tellp());
+         auto wipe = fc::make_scoped_exit([&]{ OPENSSL_cleanse(plain.data(), plain.size()); });
+         fc::datastream<char*> stream(plain.data(), plain.size());
+         write(stream);
+         _wallet.cipher_keys = fc::aes_encrypt(_checksum, plain);
       }
    }
 
@@ -174,6 +224,16 @@ public:
          key_type = _default_key_type;
 
       private_key_type priv_key;
+      if (key_type == "ML-DSA-65") {
+         secret<32> seed;
+         secret<4032> sk;
+         std::array<uint8_t,1952> pk;
+         FC_ASSERT(RAND_bytes(seed.bytes.data(),32) == 1);
+         FC_ASSERT(flon_wallet_expand(pk.data(), sk.bytes.data(), seed.bytes.data()) == 0);
+         auto id = fc::base64_encode(pk);
+         FC_ASSERT(_seeds.emplace(id, seed.bytes).second);
+         return id;
+      }
       if(key_type == "K1")
          priv_key = fc::crypto::private_key::generate<fc::ecc::private_key_shim>();
       else if(key_type == "R1")
@@ -248,6 +308,7 @@ public:
 
    map<public_key_type,private_key_type>   _keys;
    fc::sha512                              _checksum;
+   seeds                                   _seeds;
 
 #ifdef __unix__
    mode_t                  _old_umask;
@@ -344,6 +405,7 @@ void soft_wallet::lock()
       key.second = private_key_type();
 
    my->_keys.clear();
+   detail::clear_seeds(my->_seeds);
    my->_checksum = fc::sha512();
 } FC_CAPTURE_AND_RETHROW() }
 
@@ -351,11 +413,7 @@ void soft_wallet::unlock(string password)
 { try {
    FC_ASSERT(password.size() > 0);
    auto pw = fc::sha512::hash(password.c_str(), password.size());
-   vector<char> decrypted = fc::aes_decrypt(pw, my->_wallet.cipher_keys);
-   auto pk = fc::raw::unpack<plain_keys>(decrypted);
-   FC_ASSERT(pk.checksum == pw);
-   my->_keys = std::move(pk.keys);
-   my->_checksum = pk.checksum;
+   my->decrypt(pw, true);
 } EOS_RETHROW_EXCEPTIONS(chain::wallet_invalid_password_exception,
                           "Invalid password for wallet: \"${wallet_name}\"", ("wallet_name", get_wallet_filename())) }
 
@@ -363,11 +421,26 @@ void soft_wallet::check_password(string password)
 { try {
    FC_ASSERT(password.size() > 0);
    auto pw = fc::sha512::hash(password.c_str(), password.size());
-   vector<char> decrypted = fc::aes_decrypt(pw, my->_wallet.cipher_keys);
-   auto pk = fc::raw::unpack<plain_keys>(decrypted);
-   FC_ASSERT(pk.checksum == pw);
+   my->decrypt(pw, false);
 } EOS_RETHROW_EXCEPTIONS(chain::wallet_invalid_password_exception,
                           "Invalid password for wallet: \"${wallet_name}\"", ("wallet_name", get_wallet_filename())) }
+
+std::optional<signature_type> soft_wallet::try_sign_quantum(const digest_type& digest, const string& id) {
+   if (is_locked()) return {};
+   auto it = my->_seeds.find(id);
+   if (it == my->_seeds.end()) return {};
+   detail::secret<4032> sk;
+   detail::secret<32> rnd;
+   std::array<uint8_t,1952> pk;
+   FC_ASSERT(flon_wallet_expand(pk.data(), sk.bytes.data(), it->second.data()) == 0);
+   FC_ASSERT(fc::base64_encode(pk) == id);
+   FC_ASSERT(RAND_bytes(rnd.bytes.data(),32) == 1);
+   fc::crypto::quantum_signature sig;
+   sig.bytes.resize(3309);
+   FC_ASSERT(flon_wallet_sign(sig.bytes.data(), reinterpret_cast<const uint8_t*>(digest.data()),
+                              sk.bytes.data(), rnd.bytes.data()) == 0);
+   return signature_type(std::move(sig));
+}
 
 void soft_wallet::set_password( string password )
 {

@@ -15,6 +15,7 @@ if(APPLE)
 endif(APPLE)
 
 add_library( wallet_plugin
+             qsa_sign.c
              wallet.cpp
              wallet_plugin.cpp
              wallet_manager.cpp
@@ -23,3 +24,4 @@ add_library( wallet_plugin
 
 target_link_libraries( wallet_plugin eosio_chain custom_appbase ${security_framework} ${corefoundation_framework} ${localauthentication_framework} ${cocoa_framework})
 target_include_directories( wallet_plugin PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" )
+set_source_files_properties(qsa_sign.c PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/libraries/mldsa-native/mldsa")

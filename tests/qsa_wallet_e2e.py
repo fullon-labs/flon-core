@@ -1,0 +1,188 @@
+"""Run with python3 tests/qsa_wallet_e2e.py BUILD_DIR. Never connects to an existing chain."""
+import base64
+import contextlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait(check, process):
+    for _ in range(240):
+        if process.poll() is not None:
+            raise RuntimeError("local daemon exited")
+        try:
+            if check():
+                return
+        except OSError:
+            pass
+        time.sleep(0.25)
+    raise TimeoutError("local daemon did not reach expected state")
+
+
+@contextlib.contextmanager
+def daemon(args, log):
+    with open(log, "ab") as out:
+        proc = subprocess.Popen(args, stdout=out, stderr=out)
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def run(build, root):
+    cli, node, wallet = [build / "programs" / d / n for d, n in
+                         [("client", "fucli"), ("node", "funod"), ("wallet", "fuwal")]]
+    bios = Path(__file__).resolve().parents[1] / "libraries/testing/contracts/sys.bios"
+    address = f"127.0.0.1:{port()}"
+    url = "http://" + address
+    sock = root / "w.sock"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def rpc(method, args=None):
+        req = urllib.request.Request(url + "/v1/" + method, json.dumps(args or {}).encode(),
+                                     {"Content-Type": "application/json"})
+        try:
+            return json.load(opener.open(req, timeout=4))
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(method + ": " + error.read().decode()[:1600]) from error
+
+    def command(*args, fail=False, stdin=None):
+        result = subprocess.run([cli, "--no-auto-wallet", "-u", url, "--wallet-url", "unix://" + str(sock),
+                                 *args], input=stdin, text=True, capture_output=True, timeout=30)
+        if fail:
+            assert result.returncode, "unexpectedly accepted: " + args[0]
+        elif result.returncode:
+            raise RuntimeError(args[0] + ": " + result.stderr[-1600:])
+        return result.stdout
+
+    private, public = [s.split(": ")[1] for s in command("create", "key", "--to-console").splitlines()]
+    genesis = root / "genesis.json"
+    genesis.write_text(json.dumps({"initial_key": public}))
+    cfg = root / "cfg"
+    cfg.mkdir()
+    # Keep even the disposable producer key off argv.
+    (cfg / "config.ini").write_text(f"signature-provider = {public}=KEY:{private}\n")
+    node_args = [node, "--config-dir", cfg, "--data-dir", root / "node", "--http-server-address", address,
+                 "--p2p-listen-endpoint", f"127.0.0.1:{port()}", "--producer-name", "flon",
+                 "--enable-stale-production", "--plugin", "eosio::producer_api_plugin",
+                 "--plugin", "eosio::chain_api_plugin", "--chain-state-db-size-mb", "128",
+                 "--chain-state-db-guard-size-mb", "4", "--resource-monitor-not-shutdown-on-threshold-exceeded"]
+    wallet_args = [wallet, "--config-dir", root/"wallet", "--data-dir", root/"wallet", "--unix-socket-path", sock]
+    feature = "QUANTUM_SAFE_AUTHORIZATION_V1"
+    level = "flon@active"
+    with daemon(wallet_args, root/"wallet.log") as w:
+        wait(sock.exists, w)
+        password = json.loads(command("wallet", "create", "--to-console").splitlines()[-1])
+        command("wallet", "import", "--private-key", stdin=private+"\n")
+
+        def key():
+            return json.loads(command("wallet", "create_key", "ML-DSA-65").split(": ")[-1])
+
+        k1, k2, k3 = key(), key(), key()
+        assert all(len(base64.b64decode(k, validate=True)) == 1952 for k in [k1,k2,k3])
+        with daemon(node_args + ["--genesis-json", genesis], root/"node.log") as n:
+            wait(lambda: rpc("chain/get_info")["head_block_num"] > 1, n)
+            command("quantum", "bind", level, k1, fail=True)
+    # Restart fuwal to prove on-disk recovery; never unlock the user's wallet.
+    path = cfg/"protocol_features"/f"BUILTIN-{feature}.json"
+    feature_def = json.loads(path.read_text())
+    feature_def["subjective_restrictions"].update(enabled=True, preactivation_required=False)
+    path.write_text(json.dumps(feature_def))
+    with daemon(wallet_args, root/"wallet.log") as w, daemon(node_args, root/"node.log") as n:
+        wait(sock.exists, w)
+        command("wallet", "open")
+        command("wallet", "unlock", "--password", stdin=password+"\n")
+        wait(lambda: rpc("chain/get_info"), n)
+        features = rpc("producer/get_supported_protocol_features")
+        by_name = {f["specification"][0]["value"]: f["feature_digest"] for f in features}
+        for codename in ["PREACTIVATE_FEATURE", feature]:
+            digest = by_name[codename]
+            rpc("producer/schedule_protocol_feature_activations", {"protocol_features_to_activate":[digest]})
+            wait(lambda: any(f["feature_digest"] == digest for f in
+                             rpc("chain/get_activated_protocol_features")["activated_protocol_features"]), n)
+            height = rpc("chain/get_info")["head_block_num"]
+            wait(lambda: rpc("chain/get_info")["head_block_num"] > height, n)
+
+        def state(perm):
+            entries = rpc("chain/get_account", {"account_name":"flon"})["permissions"]
+            return next(p for p in entries if p["perm_name"] == perm)["quantum_authorization"]
+
+        def submit(*args):
+            result = json.loads(command("quantum", *args))
+            block = result["processed"]["block_num"]
+            wait(lambda: rpc("chain/get_info")["head_block_num"] >= block, n)
+            committed = rpc("chain/get_block", {"block_num_or_id":str(block)})
+            assert any(r["status"] == "executed" and r["trx"]["id"] == result["transaction_id"]
+                       for r in committed["transactions"])
+
+        # Native setabi installs the ABI for the ordinary test action.
+        command("set", "abi", "flon", str(bios/"sys.bios.abi"))
+        command("create", "account", "flon", "strictacct", public)
+        submit("bind", level, k1, "--policy", "reuse")
+        assert state("active")["mode"] == "transition"
+        dual = json.loads(command("quantum", "finalize", level, "-d"))
+        assert [s.split("_")[1] for s in dual["signatures"]] == ["K1","MLDSA65"]
+        def rejected(tx):
+            command("push", "transaction", json.dumps(tx), "--skip-sign", "--return-failure-trace", "false", fail=True)
+        for signature in dual["signatures"]:
+            rejected(dict(dual, signatures=[signature]))
+        assert state("active")["mode"] == "transition"
+        submit("finalize", level)
+        assert state("active")["mode"] == "quantum_only"
+        action = ["action", level, "flon", "reqauth", '{"from":"flon"}']
+        ordinary = json.loads(command("quantum", *action, "-d"))
+        assert [s.split("_")[1] for s in ordinary["signatures"]] == ["MLDSA65"]
+        ext = bytes.fromhex(ordinary["transaction_extensions"][0][1])
+        assert len(ext) < 64 and base64.b64decode(k1) not in ext
+        submit(*action)
+        stale = json.loads(command("quantum", *action, "-d"))
+        submit(*action, "--next-key", k2)
+        assert state("active")["current_public_key"] == k2 and int(state("active")["epoch"]) == 1
+        rejected(stale)
+        submit(*action)
+        # Independent permission with mandatory rotation, including during cutover.
+        owner = "strictacct@active"
+        submit("bind", owner, k1)
+        command("quantum", "finalize", owner, fail=True)
+        submit("finalize", owner, "--next-key", k2)
+        strict = ["action", owner, "flon", "reqauth", '{"from":"strictacct"}']
+        command("quantum", *strict, fail=True)
+        submit(*strict, "--next-key", k3)
+        strict_perms = rpc("chain/get_account", {"account_name":"strictacct"})["permissions"]
+        assert next(p for p in strict_perms if p["perm_name"] == "active")["quantum_authorization"]["current_public_key"] == k3
+        assert state("active")["current_public_key"] == k2
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="flon-qs-", dir="/tmp") as tmp:
+        try:
+            run(Path(sys.argv[1]).resolve(), Path(tmp))
+        except Exception:
+            # Only diagnostics from the node, never wallet RPC payloads.
+            path = Path(tmp)/"node.log"
+            if path.exists():
+                lines = path.read_text(errors="replace").splitlines()
+                for line in lines[-30:]:
+                    if not any(s in line for s in ["KEY:", "PVT_", "signature-provider"]):
+                        print(line[:400], file=sys.stderr)
+            raise
+    print("PASS: persisted wallet, dual migration, signature-only reuse, rotation, independent strict permission")

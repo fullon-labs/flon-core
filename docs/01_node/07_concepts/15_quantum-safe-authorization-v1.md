@@ -988,6 +988,36 @@ The implementation sequence below is not an activation checklist. Release requir
 8. Replay, fork, mixed-mode, abuse, and performance test suites.
 9. Staged testnet activation and security review.
 
+### Software wallet and CLI workflow (feature branch)
+
+Use an isolated network with the feature already active. The commands do not
+activate it. Configure both the node URL and a trusted local wallet Unix socket.
+The first version handles one directly keyed permission per command, not hardware
+signers, delegated permissions, or threshold signing.
+
+1. Run `fucli wallet create_key ML-DSA-65` in the unlocked software wallet.
+   The result is a canonical base64 **public** key. Back up the encrypted wallet
+   and password before binding it. Legacy key exports do not include PQ seeds.
+2. Run `fucli quantum bind alice@active PUBLIC_KEY --policy reuse`. The current
+   K1/R1 key authorizes binding. Verify the transition state using `get account`.
+3. Run `fucli quantum finalize alice@active`. The wallet signs the same
+   transaction with the legacy key and the bound ML-DSA key. Only successful
+   finalization cuts over that permission.
+4. Run `fucli quantum action alice@active CONTRACT ACTION JSON`. The client
+   resolves the current key, generation, and epoch from the selected node.
+   The key selector is local wallet RPC metadata, not transaction data.
+5. To rotate, generate and back up another key, then add `--next-key NEXT`
+   to the action. With the default `strict` policy this is required on
+   finalization **and** every subsequent action. Treat an RPC acceptance as
+   provisional: retain the previous key across forks and re-read chain state
+   before signing a replacement. A stale claim must not be blindly retried.
+
+All three quantum commands accept `-d` to sign without broadcasting. Wallet
+files containing PQ seeds require a PQ-aware fuwal; legacy-only wallet files
+retain their original format. Do not rely on an old backup to restore a key
+generated after that backup. Run `python3 tests/qsa_wallet_e2e.py BUILD_DIR`
+with matching funod, fuwal and fucli binaries to exercise a disposable chain.
+
 ## 23. References
 
 - [NIST FIPS 204: Module-Lattice-Based Digital Signature Standard](https://doi.org/10.6028/NIST.FIPS.204)

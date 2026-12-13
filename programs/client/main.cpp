@@ -72,6 +72,8 @@ Options:
 #include <locale>
 #include <unordered_map>
 #include <fc/crypto/hex.hpp>
+#include <fc/crypto/base64.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
 #include <fc/variant.hpp>
 #include <fc/io/datastream.hpp>
 #include <fc/io/json.hpp>
@@ -417,7 +419,8 @@ void sign_transaction(signed_transaction& trx, fc::variant& required_keys, const
    trx = signed_trx.as<signed_transaction>();
 }
 
-fc::variant push_transaction( signed_transaction& trx, const std::vector<public_key_type>& signing_keys = std::vector<public_key_type>() )
+fc::variant push_transaction( signed_transaction& trx, const std::vector<public_key_type>& signing_keys = {},
+                              const std::string& quantum_key = {} )
 {
    auto info = get_info();
 
@@ -446,6 +449,15 @@ fc::variant push_transaction( signed_transaction& trx, const std::vector<public_
    }
 
    auto sign_trx = [&] () {
+      if (!quantum_key.empty()) {
+         if (!signing_keys.empty()) {
+            fc::variant legacy(signing_keys);
+            sign_transaction(trx, legacy, info.chain_id);
+         }
+         trx = call(wallet_url, wallet_func_base + "/sign_quantum_transaction",
+                    fc::variants{fc::variant(trx), fc::variant(quantum_key), fc::variant(info.chain_id)}).as<signed_transaction>();
+         return;
+      }
       fc::variant required_keys;
       if (signing_keys.size() > 0) {
          required_keys = fc::variant(signing_keys);
@@ -3164,7 +3176,7 @@ int main( int argc, char** argv ) {
    string wallet_create_key_type;
    auto createKeyInWallet = wallet->add_subcommand("create_key", localized("Create private key within wallet"));
    createKeyInWallet->add_option("-n,--name", wallet_name, localized("The name of the wallet to create key into"))->capture_default_str();
-   createKeyInWallet->add_option("key_type", wallet_create_key_type, localized("Key type to create (K1/R1)"))->type_name("K1/R1")->capture_default_str();
+   createKeyInWallet->add_option("key_type", wallet_create_key_type, localized("Key type to create (K1/R1/ML-DSA-65)"))->type_name("K1/R1/ML-DSA-65")->capture_default_str();
    createKeyInWallet->callback([&wallet_name, &wallet_create_key_type] {
       //an empty key type is allowed -- it will let the underlying wallet pick which type it prefers
       fc::variants vs = {fc::variant(wallet_name), fc::variant(wallet_create_key_type)};
@@ -3295,6 +3307,84 @@ int main( int argc, char** argv ) {
    });
 
    // Push subcommand
+   auto quantum = app.add_subcommand("quantum", "Permission-bound ML-DSA-65 transactions")->require_subcommand();
+   string qs_level, qs_public, qs_policy = "strict", qs_contract, qs_action, qs_data, qs_next;
+   for (string op : {"bind", "finalize", "action"}) {
+      auto cmd = quantum->add_subcommand(op, op == "bind" ? "Start legacy-authorized migration" :
+                        op == "finalize" ? "Finalize migration with both signatures" : "Sign one action; optionally rotate");
+      cmd->add_option("permission", qs_level, "Exact account@permission")->required();
+      if (op == "bind") {
+         cmd->add_option("public_key", qs_public, "Wallet-generated base64 ML-DSA-65 public key")->required();
+         cmd->add_option("--policy", qs_policy, "strict (rotate every transaction) or reuse");
+      } else {
+         cmd->add_option("--next-key", qs_next, "Rotate to this base64 public key");
+         if (op == "action") {
+            cmd->add_option("contract", qs_contract)->required();
+            cmd->add_option("action", qs_action)->required();
+            cmd->add_option("data", qs_data, "ABI JSON or file")->required();
+         }
+      }
+      cmd->add_flag("-d,--dont-broadcast", tx_dont_broadcast, "Return the signed transaction without broadcasting");
+      cmd->callback([&, op] {
+         // A rejected migration/rotation must result in a failing CLI exit status.
+         tx_rtn_failure_trace = false;
+         auto at = qs_level.find('@');
+         FC_ASSERT(at != string::npos && at && at+1 < qs_level.size() && qs_level.find('@', at+1) == string::npos);
+         permission_level level{name(qs_level.substr(0,at)), name(qs_level.substr(at+1))};
+         auto activated = call("/v1/chain/get_activated_protocol_features", fc::mutable_variant_object("limit", 1024));
+         bool enabled = false;
+         for (const auto& f : activated["activated_protocol_features"].get_array())
+            for (const auto& s : f["specification"].get_array())
+               if (s["value"].as_string() == "QUANTUM_SAFE_AUTHORIZATION_V1") enabled = true;
+         FC_ASSERT(enabled, "Quantum authorization not active on selected chain");
+         auto account = call(get_account_func, fc::mutable_variant_object("account_name",level.actor));
+         fc::variant perm;
+         for (const auto& p : account["permissions"].get_array())
+            if (p["perm_name"].as<name>() == level.permission) perm = p;
+         FC_ASSERT(!perm.is_null(), "Permission not found");
+         fc::variant state;
+         if (perm.get_object().contains("quantum_authorization")) state = perm["quantum_authorization"];
+         auto generation = state.is_null() ? uint64_t(0) : state["generation"].as_uint64();
+         auto mode = state.is_null() ? string("legacy") : state["mode"].as_string();
+         auto decode_key = [](const string& text) {
+            chain::qs_key k;
+            FC_ASSERT(text.size() == 2604, "Expected base64 ML-DSA-65 public key");
+            auto raw = fc::base64_decode(text);
+            FC_ASSERT(raw.size() == k.size() && fc::base64_encode(raw) == text);
+            std::copy(raw.begin(), raw.end(), k.begin());
+            return k;
+         };
+         signed_transaction tx;
+         vector<public_key_type> legacy;
+         string signer;
+         if (op != "action") {
+            const auto& keys = perm["required_auth"]["keys"].get_array();
+            FC_ASSERT(keys.size() == 1, "Migration requires a single legacy key");
+            legacy.push_back(keys[0]["key"].as<public_key_type>());
+         }
+         if (op == "bind") {
+            FC_ASSERT(mode == "legacy" && (qs_policy == "reuse" || qs_policy == "strict"));
+            chain::qs_bind bind{level,generation,1,0,decode_key(qs_public),uint8_t(qs_policy == "reuse")};
+            tx.actions.emplace_back(vector{level},config::system_account_name,name("bindqs"),fc::raw::pack(bind));
+         } else {
+            FC_ASSERT(mode == (op == "finalize" ? "transition" : "quantum_only"), "Wrong migration phase");
+            signer = state["current_public_key"].as_string();
+            chain::qs_claim claim{level,1,0,generation,state["epoch"].as_uint64(),{}};
+            if (!qs_next.empty()) {
+               FC_ASSERT(qs_next != signer, "Next key must be different");
+               claim.action = 1;
+               claim.next = decode_key(qs_next);
+            } else FC_ASSERT(state["key_policy"].as_string() == "reuse_until_rotation", "Strict policy requires --next-key");
+            tx.transaction_extensions.emplace_back(chain::qs_extension_id,fc::raw::pack(vector{claim}));
+            if (op == "finalize")
+               tx.actions.emplace_back(vector{level},config::system_account_name,name("finalizeqs"),fc::raw::pack(chain::qs_target{level,generation}));
+            else
+               tx.actions.emplace_back(vector{level},name(qs_contract),name(qs_action),
+                     variant_to_bin(name(qs_contract),name(qs_action),json_from_file_or_string(qs_data)));
+         }
+         std::cout << fc::json::to_pretty_string(push_transaction(tx, legacy, signer)) << std::endl;
+      });
+   }
    auto push = app.add_subcommand("push", localized("Push arbitrary transactions to the blockchain"));
    push->require_subcommand();
 
