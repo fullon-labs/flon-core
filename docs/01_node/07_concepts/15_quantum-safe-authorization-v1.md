@@ -707,9 +707,62 @@ and any newly registered keys. Historical queries must identify the branch and b
 
 Per quantum claim, reuse adds 3309 signature bytes; rotation adds 3309 + 1952 = 5261 bytes.
 Both also incur claim and envelope framing. Binding carries 1952 key bytes plus the legacy authorization.
-At 4000 single-claim transactions/s these payloads alone represent about 12.6 MiB/s for reuse or
-20.1 MiB/s for rotation. State grows by 1920 raw bytes per live key relative to a 32-byte handle,
-before metadata, indexes and reversible history. Measure sustained throughput for the actual policy mix.
+
+### 16.1 Live state at one million accounts (estimate per full node)
+
+Keep the full key **per migrated permission**, allocated on demand. Do not preallocate keys for
+legacy permissions. A 32-byte commitment (H) is compared below for sizing only; it is not a second
+V1 authorization mode. At N live migrated permissions, the raw fields occupy 1952 × N versus
+32 × N bytes. Rotation replaces the current key rather than appending another live key.
+
+| Migration among 1,000,000 accounts | Live keys | Full keys | H only | Extra live state |
+|---|---:|---:|---:|---:|
+| 10% migrate active only | 100,000 | 195.2 MB | 3.2 MB | 192 MB |
+| All migrate active only | 1,000,000 | 1.952 GB | 32 MB | 1.920 GB |
+| All migrate both owner and active | 2,000,000 | 3.904 GB | 64 MB | 3.840 GB |
+
+MB and GB here are decimal. These are field sizes, not measured database size or resident memory;
+they exclude metadata, indexes, allocation overhead, reversible undo data and snapshot copies.
+
+### 16.2 Retained block history and bandwidth-limited TPS (model, not a benchmark)
+
+Assume one quantum claim per successful transaction, an already bound permission, and identical
+application payloads. In the hypothetical H design each transaction reveals the **current** key;
+a rotation also signs and records the **next H**. In V1 the current key comes from pre-state and
+only rotation transmits the **next full key**. Every row includes one 3309-byte signature.
+
+| Design and action | Key material in transaction | Cryptographic bytes/tx | Raw contribution per million tx to full blocks.log | Model ceiling (tx/s) |
+|---|---|---:|---:|---:|
+| V1: ordinary reuse | None | 3309 | 3.309 GB | 632 |
+| H only: ordinary reuse | Current key | 5261 | 5.261 GB | 398 |
+| V1: rotate every transaction | Next key | 5261 | 5.261 GB | 398 |
+| H only: rotate every transaction | Current key + next H | 5293 | 5.293 GB | 396 |
+
+For U reuse and R rotation transactions, the extra raw history in the H design is
+**1952 × U + 32 × R bytes**. At a sustained 100 single-claim tx/s this is **16.87 GB/day**
+for all reuse, but only **0.276 GB/day** for all rotation. These are differences between
+designs, not total log growth. Exclude initial binds, migration, transaction framing, receipts,
+compression and pruning from this comparison. Historical bytes accumulate on archive nodes;
+live permission state instead scales with the number of bound permissions. Neither total is a
+substitute for the other when budgeting node resources.
+
+**Observed parameter, not observed TPS:** on 2026-12-13 the FullOn mainnet RPC
+(`https://m.flonscan.io/v1/chain/get_table_rows`, code/scope `flon`, table `global`)
+returned `max_block_net_usage = 1,048,576` bytes. The source block interval is 500 ms
+(`libraries/chain/include/eosio/chain/config.hpp`). The table uses
+`2 × floor(1,048,576 / cryptographic_bytes_per_tx)`: every slot filled, with the entire
+block NET budget available for these raw fields. This is not a measurement of packed block
+size, actual NET billing or sustainable TPS. Action bytes, resource accounting, CPU limits,
+signature verification, state writes and propagation can change the result.
+
+**Measurement gate:** on identical hardware and action workloads, compare legacy, all-reuse,
+all-rotate and a documented mixed workload. Record the change in unpruned blocks.log bytes per
+included transaction over the same block range (report empty-block overhead), included TPS,
+and database and snapshot size before and after the same number of migrated permissions at LIB.
+Report node version, limits and compression settings. Until measured, do not report the estimates
+above as production storage or throughput results.
+
+### 16.3 Resource controls and verification benchmarks
 
 Required resource controls:
 
