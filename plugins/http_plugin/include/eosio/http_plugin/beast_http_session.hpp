@@ -95,6 +95,7 @@ class beast_http_session : public detail::abstract_conn,
    std::atomic<bool> request_reserved_{false};
    bool completed_request_ = false;
    std::atomic<bool> closed_{false};
+   std::atomic<bool> keep_alive_idle_expired_{false};
    std::mutex deadline_mutex_;
    std::atomic<uint64_t> deadline_generation_{0};
 
@@ -122,7 +123,7 @@ class beast_http_session : public detail::abstract_conn,
       deadline_.cancel(ignored);
    }
 
-   void arm_deadline(std::chrono::milliseconds timeout, const char* stage) {
+   void arm_deadline(std::chrono::milliseconds timeout, const char* stage, bool keep_alive_idle = false) {
       std::lock_guard<std::mutex> lock(deadline_mutex_);
       beast::error_code ignored;
       deadline_.cancel(ignored);
@@ -130,11 +131,18 @@ class beast_http_session : public detail::abstract_conn,
       if (timeout.count() == 0 || closed_.load(std::memory_order_relaxed))
          return;
       deadline_.expires_after(timeout);
-      deadline_.async_wait([self = this->shared_from_this(), stage, generation](beast::error_code ec) {
+      deadline_.async_wait([self = this->shared_from_this(), stage, generation, keep_alive_idle](beast::error_code ec) {
          if (!ec && generation == self->deadline_generation_.load(std::memory_order_relaxed)) {
-            fc_wlog(self->plugin_state_->get_logger(),
-                    "HTTP ${stage} timeout from ${endpoint}",
-                    ("stage", stage)("endpoint", self->remote_endpoint_));
+            if (keep_alive_idle) {
+               self->keep_alive_idle_expired_.store(true);
+               fc_dlog(self->plugin_state_->get_logger(),
+                       "HTTP keep-alive idle timeout from ${endpoint}",
+                       ("endpoint", self->remote_endpoint_));
+            } else {
+               fc_wlog(self->plugin_state_->get_logger(),
+                       "HTTP ${stage} timeout from ${endpoint}",
+                       ("stage", stage)("endpoint", self->remote_endpoint_));
+            }
             self->do_eof();
          }
       });
@@ -316,7 +324,7 @@ public:
    void do_read_header() {
       read_begin_ = steady_clock::now();
       arm_deadline(completed_request_ ? plugin_state_->idle_timeout : plugin_state_->header_timeout,
-                   completed_request_ ? "keep-alive idle" : "header read");
+                   completed_request_ ? "keep-alive idle" : "header read", completed_request_);
 
       // Read a request
       http::async_read_header(
@@ -334,6 +342,9 @@ public:
          // See on_read comment below
          if(ec == http::error::end_of_stream || ec == asio::error::connection_reset)
             return do_eof();
+
+         if (ec == asio::error::operation_aborted && keep_alive_idle_expired_.load())
+            return;
 
          return fail(ec, "read_header", plugin_state_->get_logger(), "closing connection");
       }
