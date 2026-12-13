@@ -329,7 +329,11 @@ quantum_signature_digest_i = SHA256(
 )
 ```
 
-ML-DSA-65 signs `quantum_signature_digest_i` with context `FLON-QS-TX-v1`.
+ML-DSA-65 signs the 32 digest bytes as the message using pure FIPS 204 ML-DSA with ASCII context
+`FLON-QS-TX-v1` (no terminating NUL). Use the existing transaction::sig_digest rule for
+legacy_content_digest: an empty context-free-data vector contributes 32 zero bytes; otherwise hash the
+canonical packed vector, including element boundaries. Replay verifies the recorded signature; it never
+re-signs or compares against newly generated signature bytes.
 
 This binds the proof to:
 
@@ -435,6 +439,32 @@ with the current state, reconstructs the signed digest and verifies the archived
 Only successful transactions advance state. This works offline using public protocol rules and complete
 blocks. An ID-only receipt or pruned signature data is insufficient: report incomplete history, never a
 successful full verification. Replay from a trusted snapshot independently validates only the suffix.
+
+**Validation mode.** Full verification must perform QSA authorization even for irreversible blocks,
+previously validated flags, or trusted producers. The controller's light-validation and replay shortcuts
+can skip ordinary authorization. An implementation claiming independent verification must explicitly
+cover those paths, including mixed legacy signatures and migration dual authorization. Even a trusted
+state-reconstruction mode must apply all consensus state transitions. Local deadlines, memory exhaustion
+and unavailable history interrupt verification; only deterministic rule violations establish invalidity.
+For V1 user-submitted QSA claims the receipt must contain the packed transaction and match the executed
+result. An ID-only receipt encoded in that position in an authentic block is invalid. If only a pruned
+local copy is available, fetch the complete block and authenticate it before deciding validity.
+
+**Historical rules.** Resolve feature activation and verifier rules from the parent branch plus the
+candidate block's protocol-feature processing at the normal controller activation point, before user
+transactions. Never select by latest software defaults, wall time or height alone. Future revisions that
+change accepted bytes or validity require their own activation and must preserve old decoding and
+verification. Before activation freeze extension and signature variant tags, enum values, optional-field
+encoding, canonical length rules, size/work limits and receipt encoding with published positive and
+negative byte vectors. Replay uses block time for expiration, recovery delays and last_rotated_at
+(initialize on bind, update on successful rotation or recovery, retain on reuse).
+
+**Snapshot boundary.** Bind the snapshot to its chain ID and exact head block ID. Check that the first
+successor links to that ID. A post-activation snapshot restores QSA objects, both generations including
+retained deletion counters, pending recovery operations, activated features and ordinary chain/contract
+state (including approvals, nonces and duplicate-transaction history). Reject incompatible or missing
+mandatory sections; initialize empty QSA state only for a verified pre-activation boundary. If a desired
+fork diverges before the available snapshot/undo boundary, restart from a suitable earlier anchor.
 
 ## 11. State machine
 
@@ -632,6 +662,24 @@ a local submission receipt or relayer nonce cache is insufficient.
   execution time and how cancellation affects wallet key state.
 
 ## 14. Protocol activation and upgrade compatibility
+
+### Fork-switch invariant (applies across activation)
+
+Use the common ancestor's block ID as the rollback boundary. Abort speculative pending work, pop the old
+branch newest first and apply the candidate oldest first, in receipt order. Enforce the chain's existing
+irreversible boundary. If a candidate block fails deterministic validation after part of its branch was
+applied, undo the entire candidate suffix and restore the former valid head. Publish a head as verified only
+after its block has fully committed. Crash recovery must resume from a consistent block revision or rebuild.
+
+The same undo boundary covers commitments, timestamps, modes, generations, recovery records, protocol
+activations, duplicate IDs, msig approvals/delays, interop nonces and application effects. Requeue a
+detached transaction only after normal admission against the selected branch. A successful signature check
+can be cached for identical signed bytes under the same verification rules; a cached permission decision,
+pending key promotion or relay submission cannot establish canonical execution. A wallet retires the old
+private key only after confirming the successful retiring transaction's block ID is an ancestor of the
+irreversible head. A different block reaching the same height is insufficient.
+
+### Activation and rollout
 
 QSA-V1 is a consensus feature and requires a protocol feature such as:
 
@@ -842,6 +890,15 @@ signature submissions without making rejection behavior consensus-dependent.
 - History, trace, and RPC response amplification.
 
 ### 20.4 Acceptance gates
+
+- Construct sibling branches from the same parent: A rotates and consumes an interop nonce; B retains the
+  key and includes two distinct reuses. Switch A to B and compare canonical state, nonces, duplicate IDs
+  and receipts against cold replay of B. Repeat with a successful first candidate block and invalid second
+  block; assert the original A head and all state are restored. Include a sibling crossing activation.
+- Replay the same archive with empty and warm signature caches and after a process restart. Compare final
+  block ID, receipt roots and deterministically serialized consensus state with uninterrupted execution.
+  Repeat from a matching snapshot; exercise wrong-parent snapshots, missing generation tombstones,
+  pruned local inputs, authentic malformed receipts and invalid mixed/dual signatures in irreversible blocks.
 
 - No change to legacy transaction IDs, digests, replay results, or authorization behavior.
 - All consensus implementations reproduce the published vectors.
