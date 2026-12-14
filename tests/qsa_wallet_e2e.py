@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import argparse
 
 
 def port():
@@ -47,10 +48,17 @@ def daemon(args, log):
                 proc.wait()
 
 
-def run(build, root):
+def run(build, root, fast=False, msig=None, old_msig=None, cdt=None):
     cli, node, wallet = [build / "programs" / d / n for d, n in
                          [("client", "fucli"), ("node", "funod"), ("wallet", "fuwal")]]
     bios = Path(__file__).resolve().parents[1] / "libraries/testing/contracts/sys.bios"
+    boot = bios.parent/"sys.boot"
+    if msig:
+        # The checked-in bootstrap fixture predates setpriv. Compile the source
+        # into the private test directory instead of changing the shipped WASM.
+        subprocess.run([cdt or "cdt-cpp","-abigen","-contract","sys.boot","-o",root/"sys.boot.wasm",
+                        boot/"sys.boot.cpp"],check=True,stdout=subprocess.DEVNULL,cwd=root)
+        boot = root
     address = f"127.0.0.1:{port()}"
     url = "http://" + address
     sock = root / "w.sock"
@@ -104,7 +112,10 @@ def run(build, root):
     # Restart fuwal to prove on-disk recovery; never unlock the user's wallet.
     path = cfg/"protocol_features"/f"BUILTIN-{feature}.json"
     feature_def = json.loads(path.read_text())
-    feature_def["subjective_restrictions"].update(enabled=True, preactivation_required=False)
+    feature_def["subjective_restrictions"]["enabled"] = True
+    assert feature_def["subjective_restrictions"]["preactivation_required"]
+    if fast:
+        feature_def["subjective_restrictions"]["preactivation_required"] = False
     path.write_text(json.dumps(feature_def))
     with daemon(wallet_args, root/"wallet.log") as w, daemon(node_args, root/"node.log") as n:
         wait(sock.exists, w)
@@ -115,7 +126,17 @@ def run(build, root):
         by_name = {f["specification"][0]["value"]: f["feature_digest"] for f in features}
         for codename in ["PREACTIVATE_FEATURE", feature]:
             digest = by_name[codename]
-            rpc("producer/schedule_protocol_feature_activations", {"protocol_features_to_activate":[digest]})
+            if codename == feature and not fast:
+                try:
+                    rpc("producer/schedule_protocol_feature_activations", {"protocol_features_to_activate":[digest]})
+                except RuntimeError as err:
+                    assert "preactivat" in str(err).lower()
+                else:
+                    raise AssertionError("producer accepted feature without required preactivation")
+                command("set","contract","flon",str(boot),"sys.boot.wasm","sys.boot.abi")
+                command("push","action","flon","activate",json.dumps([digest]),"-p","flon@active","-t","false")
+            else:
+                rpc("producer/schedule_protocol_feature_activations", {"protocol_features_to_activate":[digest]})
             wait(lambda: any(f["feature_digest"] == digest for f in
                              rpc("chain/get_activated_protocol_features")["activated_protocol_features"]), n)
             height = rpc("chain/get_info")["head_block_num"]
@@ -136,6 +157,27 @@ def run(build, root):
         # Native setabi installs the ABI for the ordinary test action.
         command("set", "abi", "flon", str(bios/"sys.bios.abi"))
         command("create", "account", "flon", "strictacct", public)
+        unknown=base64.b64encode(os.urandom(1952)).decode()
+        command("quantum","bind",level,unknown,fail=True)
+        voter={"actor":"flon","permission":"active"}
+        proposer={"actor":"strictacct","permission":"active"}
+        approval=json.dumps(["strictacct","cutover",voter])
+        def msig_push(action, args, auth):
+            return command("push","action","flon.msig",action,json.dumps(args),"-p",auth,"-t","false")
+        if msig:
+            command("create","account","flon","flon.msig",public)
+            command("set","contract","flon.msig",str(old_msig or msig),"flon.msig.wasm","flon.msig.abi")
+            # Keep boot code while using bios ABI. Only this test chain grants privilege.
+            command("push","action","flon","setpriv",'["flon.msig",1]',"-p",level,"-t","false")
+            inner = json.loads(command("push","action","flon","reqauth",'["flon"]',
+                                       "-p",level,"-p","strictacct@active","-x","600","-d","-j","--skip-sign"))
+            command("multisig","propose_trx","cutover",json.dumps([voter,proposer]),json.dumps(inner),"strictacct","-t","false")
+            msig_push("approve",["strictacct","cutover",voter],level)
+            msig_push("approve",["strictacct","cutover",proposer],"strictacct@active")
+            inner["delay_sec"]=6
+            command("multisig","propose_trx","delayed",json.dumps([voter,proposer]),json.dumps(inner),"strictacct","-t","false")
+            msig_push("approve",["strictacct","delayed",voter],level)
+            msig_push("approve",["strictacct","delayed",proposer],"strictacct@active")
         submit("bind", level, k1, "--policy", "reuse")
         assert state("active")["mode"] == "transition"
         dual = json.loads(command("quantum", "finalize", level, "-d"))
@@ -147,15 +189,36 @@ def run(build, root):
         assert state("active")["mode"] == "transition"
         submit("finalize", level)
         assert state("active")["mode"] == "quantum_only"
+        assert int(state("active")["approval_generation"]) == 1
+        if msig:
+            command("push","action","flon.msig","exec",'["strictacct","cutover","strictacct"]',
+                    "-p","strictacct@active","-t","false",fail=True)
+            if old_msig:
+                command("set","contract","flon.msig",str(msig),"flon.msig.wasm","flon.msig.abi","-t","false")
+                command("push","action","flon.msig","exec",'["strictacct","cutover","strictacct"]',
+                        "-p","strictacct@active","-t","false",fail=True)
+            submit("action",level,"flon.msig","approve",approval)
+            old_start=rpc("chain/get_info")["head_block_num"]
+            wait(lambda: rpc("chain/get_info")["head_block_num"] >= old_start+14,n)
+            submit("action",level,"flon.msig","approve",json.dumps(["strictacct","delayed",voter]))
+            command("push","action","flon.msig","exec",'["strictacct","delayed","strictacct"]',
+                    "-p","strictacct@active","-t","false",fail=True)
         action = ["action", level, "flon", "reqauth", '{"from":"flon"}']
         ordinary = json.loads(command("quantum", *action, "-d"))
         assert [s.split("_")[1] for s in ordinary["signatures"]] == ["MLDSA65"]
         ext = bytes.fromhex(ordinary["transaction_extensions"][0][1])
         assert len(ext) < 64 and base64.b64decode(k1) not in ext
         submit(*action)
+        command("quantum",*action,"--next-key",unknown,fail=True)
         stale = json.loads(command("quantum", *action, "-d"))
         submit(*action, "--next-key", k2)
         assert state("active")["current_public_key"] == k2 and int(state("active")["epoch"]) == 1
+        if msig:
+            msig_push("exec",["strictacct","cutover","strictacct"],"strictacct@active")
+            new_start=rpc("chain/get_info")["head_block_num"]
+            wait(lambda: rpc("chain/get_info")["head_block_num"] >= new_start+14,n)
+            msig_push("exec",["strictacct","delayed","strictacct"],"strictacct@active")
+            assert not rpc("chain/get_table_rows",{"code":"flon.msig","scope":"strictacct","table":"proposal","json":True})["rows"]
         rejected(stale)
         submit(*action)
         # Independent permission with mandatory rotation, including during cutover.
@@ -172,10 +235,19 @@ def run(build, root):
 
 
 if __name__ == "__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("build",type=Path)
+    parser.add_argument("--fast",action="store_true",help="skip contract-driven protocol preactivation")
+    parser.add_argument("--msig",type=Path,help="directory with rebuilt flon.msig.wasm and ABI")
+    parser.add_argument("--old-msig",type=Path,help="also exercise in-place upgrade of pre-cutover approvals")
+    parser.add_argument("--cdt",help="path to cdt-cpp for the bootstrap contract fixture")
+    args=parser.parse_args()
+    assert not (args.fast and args.msig)
+    assert not args.old_msig or args.msig
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="flon-qs-", dir="/tmp") as tmp:
         try:
-            run(Path(sys.argv[1]).resolve(), Path(tmp))
+            run(args.build.resolve(), Path(tmp),args.fast,args.msig,args.old_msig,args.cdt)
         except Exception:
             # Only diagnostics from the node, never wallet RPC payloads.
             path = Path(tmp)/"node.log"

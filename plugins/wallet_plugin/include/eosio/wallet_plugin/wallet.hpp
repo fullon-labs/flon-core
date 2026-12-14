@@ -176,6 +176,7 @@ class soft_wallet final : public wallet_api
       */
       std::optional<signature_type> try_sign_digest( const digest_type digest, const public_key_type public_key ) override;
       std::optional<signature_type> try_sign_quantum(const digest_type&, const string& public_key);
+      bool prove_quantum_key(const string&);
 
       std::shared_ptr<detail::soft_wallet_impl> my;
       void encrypt_keys();

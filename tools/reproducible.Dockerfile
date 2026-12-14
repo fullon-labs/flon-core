@@ -21,7 +21,7 @@ RUN apt-get update && apt-get -y upgrade && DEBIAN_FRONTEND=noninteractive apt-g
                                                                                               file \
                                                                                               git \
                                                                                               libcurl4-openssl-dev \
-                                                                                              libgmp-dev \
+                                                                                              libgmp-dev libsqlite3-dev \
                                                                                               ninja-build \
                                                                                               python3 \
                                                                                               zlib1g-dev \

@@ -402,11 +402,11 @@ Enables new `get_last_irreversible_block_num` intrinsic which returns the last i
          } )
          ( builtin_protocol_feature_t::quantum_authorization, builtin_protocol_feature_spec{
             "QUANTUM_SAFE_AUTHORIZATION_V1",
-            fc::variant("fd12f531d3701ba5f0708b46380293c94188556bf0060ebe287f5434070b6374").as<digest_type>(),
+            fc::variant("0907f5eaf8190e869bf5681d2fe64333e1b368857da405ffe59fefea9826544b").as<digest_type>(),
 /*
 Builtin protocol feature: QUANTUM_SAFE_AUTHORIZATION_V1
 
-Permission-bound ML-DSA-65 authorization with dual-signature cutover, reuse and rotation.
+FLON-QSA-V1 permission-bound ML-DSA-65; generation-aware multisig approval invalidation and WASM imports; snapshot v10
 */
             {builtin_protocol_feature_t::preactivate_feature}, {time_point{}, true, false}
          } )
@@ -634,6 +634,9 @@ Permission-bound ML-DSA-65 authorization with dual-signature cutover, reuse and 
                   ("codename", static_cast<uint32_t>( f._codename )) );
 
       uint32_t indx = static_cast<uint32_t>( f._codename );
+      if (f._codename == builtin_protocol_feature_t::quantum_authorization)
+         EOS_ASSERT(f.description_digest == builtin_itr->second.description_digest,
+                    protocol_feature_validation_exception, "Obsolete experimental QSA feature definition");
 
       if( indx < _recognized_builtin_protocol_features.size() ) {
          EOS_ASSERT( _recognized_builtin_protocol_features[indx] == _recognized_protocol_features.end(),

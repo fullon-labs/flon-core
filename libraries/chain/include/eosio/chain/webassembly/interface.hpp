@@ -449,6 +449,7 @@ namespace webassembly {
           * @retval false otherwise.
          */
          bool check_transaction_authorization(legacy_span<const char> trx_data, legacy_span<const char> pubkeys_data, legacy_span<const char> perms_data) const;
+         bool check_msig_authorization(legacy_span<const char> trx_data, legacy_span<const char> pubkeys_data, legacy_span<const char> perms_data) const;
 
          /**
           * Checks if a permission is authorized by a provided delay and a provided set of keys and permissions.
@@ -475,6 +476,7 @@ namespace webassembly {
           * @return the last used time (in microseconds since Unix epoch) of the permission.
          */
          int64_t get_permission_last_used(account_name account, permission_name permission) const;
+         uint64_t get_approval_generation(account_name account, permission_name permission) const;
 
          /**
           * Returns the creation time of an account.

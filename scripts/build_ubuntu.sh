@@ -22,7 +22,7 @@ if [[ ${INSTALL_DEPENDENT_LIBS} == true ]]; then
         python3-numpy \
         file \
         zlib1g-dev \
-        librocksdb-dev
+        librocksdb-dev libsqlite3-dev
 fi
 export CPU_CORES=${CPU_CORES:-$(nproc)}
 export BUILD_DIR=${BUILD_DIR:-"build"}

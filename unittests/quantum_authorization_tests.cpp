@@ -127,6 +127,7 @@ BOOST_AUTO_TEST_CASE(qsa_fork_switch_and_fresh_block_replay) {
    BOOST_CHECK(state(fresh).key == right.pk);
    BOOST_CHECK_EQUAL(state(fresh).generation, 2u);
    BOOST_CHECK_EQUAL(state(fresh).epoch, 1u);
+   BOOST_CHECK_EQUAL(state(fresh).approval_generation, 1u);
    auto old = make_tx(fresh, "reqauth"_n, fc::raw::pack(level.actor));
    old.sign(fresh.get_private_key(level.actor, "active"), fresh.get_chain_id());
    BOOST_CHECK_THROW(fresh.push_transaction(old), fc::exception);
@@ -174,5 +175,6 @@ BOOST_AUTO_TEST_CASE(qsa_mandatory_rotation) {
    BOOST_CHECK(state(replay).key == third.pk);
    BOOST_CHECK_EQUAL(state(replay).mode, 2);
    BOOST_CHECK_EQUAL(state(replay).epoch, 2u);
+   BOOST_CHECK_EQUAL(state(replay).approval_generation, 1u);
 }
 BOOST_AUTO_TEST_SUITE_END()

@@ -1,4 +1,5 @@
 file(GLOB HEADERS "include/eosio/wallet_plugin/*.hpp")
+find_package(SQLite3 REQUIRED)
 
 if(APPLE)
   set(SE_WALLET_SOURCES se_wallet.cpp macos_user_auth.m)
@@ -24,4 +25,5 @@ add_library( wallet_plugin
 
 target_link_libraries( wallet_plugin eosio_chain custom_appbase ${security_framework} ${corefoundation_framework} ${localauthentication_framework} ${cocoa_framework})
 target_include_directories( wallet_plugin PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" )
+target_link_libraries(wallet_plugin SQLite::SQLite3)
 set_source_files_properties(qsa_sign.c PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/libraries/mldsa-native/mldsa")

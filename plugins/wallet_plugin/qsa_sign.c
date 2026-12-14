@@ -13,3 +13,8 @@ int flon_wallet_sign(uint8_t *sig, const uint8_t *digest, const uint8_t *sk, con
    static const uint8_t prefix[] = {0, 13, 'F','L','O','N','-','Q','S','-','T','X','-','v','1'};
    return flon_wallet65_signature_internal(sig, digest, 32, prefix, sizeof(prefix), rnd, sk, 0);
 }
+
+int flon_wallet_sign_possession(uint8_t *sig,const uint8_t *challenge,const uint8_t *sk,const uint8_t *rnd) {
+   static const uint8_t prefix[] = {0, 14,'F','L','O','N','-','Q','S','-','P','O','P','-','v','1'};
+   return flon_wallet65_signature_internal(sig,challenge,32,prefix,sizeof(prefix),rnd,sk,0);
+}

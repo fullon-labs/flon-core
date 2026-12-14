@@ -12,7 +12,7 @@ struct chain_snapshot_header {
     */
 
    static constexpr uint32_t minimum_compatible_version = 2;
-   static constexpr uint32_t current_version = 9; // permission-bound QSA section
+   static constexpr uint32_t current_version = 10; // QSA section includes approval generations
    static constexpr uint32_t pre_quantum_version = 8;
 
    // TODO: should remove unsupported old versions and the related implements?
@@ -21,6 +21,7 @@ struct chain_snapshot_header {
    uint32_t version = current_version;
 
    void validate() const {
+      EOS_ASSERT(version != 9, snapshot_validation_exception, "Development QSA v9 snapshot lacks approval history; replay blocks instead");
       auto min = minimum_compatible_version;
       auto max = current_version;
       EOS_ASSERT(version >= min && version <= max,

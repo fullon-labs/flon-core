@@ -83,6 +83,7 @@ void apply_context::exec_one()
    try {
       try {
          action_return_value.clear();
+         checked_msig_actions.clear(); // never carry authorization into notifications
          receiver_account = &db.get<account_metadata_object,by_name>( receiver );
          if( !(context_free && control.skip_trx_checks()) ) {
             privileged = receiver_account->is_privileged();
@@ -341,6 +342,14 @@ void apply_context::execute_inline( action&& a ) {
    bool send_to_self = (a.account == receiver);
    bool inherit_parent_authorizations = (!disallow_send_to_self_bypass && send_to_self && (receiver == act->account) && control.is_speculative_block());
 
+   bool approved_by_msig=false;
+   if(receiver==config::msig_account_name && act->account==receiver && act->name=="exec"_n &&
+      privileged && !checked_msig_actions.empty()) {
+      EOS_ASSERT(checked_msig_actions.back()==digest_type::hash(a),unsatisfied_authorization,
+                 "Inline action differs from checked multisig proposal");
+      checked_msig_actions.pop_back();
+      approved_by_msig=true;
+   }
    flat_set<permission_level> inherited_authorizations;
    if( inherit_parent_authorizations ) {
       inherited_authorizations.reserve( a.authorization.size() );
@@ -350,7 +359,7 @@ void apply_context::execute_inline( action&& a ) {
       if (control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) {
          const auto& am=control.get_authorization_manager();
          am.check_quantum_minimum(auth,a.account,a.name);
-         EOS_ASSERT(!am.quantum_only(auth) || (trx_context.verified_qs.count(auth) &&
+         EOS_ASSERT(!am.quantum_only(auth) || approved_by_msig || (trx_context.verified_qs.count(auth) &&
                     std::find(act->authorization.begin(),act->authorization.end(),auth)!=act->authorization.end()),
                     unsatisfied_authorization,"Inline quantum permission requires transaction consent");
       }

@@ -13,3 +13,8 @@ int flon_qsa_verify_digest(const uint8_t pk[1952], const uint8_t digest[32],
   static const uint8_t ctx[] = "FLON-QS-TX-v1";
   return flon_qsa65_verify(signature, digest, 32, ctx, sizeof(ctx)-1, pk) == 0;
 }
+
+int flon_wallet_verify_possession(const uint8_t *pk,const uint8_t *challenge,const uint8_t *signature) {
+  static const uint8_t ctx[] = "FLON-QS-POP-v1";
+  return flon_qsa65_verify(signature,challenge,32,ctx,sizeof(ctx)-1,pk)==0;
+}

@@ -1,5 +1,13 @@
 include_directories( "${CMAKE_SOURCE_DIR}/plugins/wallet_plugin/include" )
 
+if(UNIX)
+  find_package(flon.cdt REQUIRED)
+  add_test(NAME qsa_wallet_storage COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/qsa_wallet_storage.py
+           $<TARGET_FILE:${KEY_STORE_EXECUTABLE_NAME}>)
+  add_test(NAME qsa_wallet_cutover COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/qsa_wallet_e2e.py
+           ${CMAKE_BINARY_DIR} --msig ${CMAKE_BINARY_DIR}/unittests/system_contracts/flon.msig --cdt ${CDT_ROOT}/bin/cdt-cpp)
+endif()
+
 file(GLOB UNIT_TESTS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*.cpp")
 list(REMOVE_ITEM UNIT_TESTS ship_client.cpp)
 list(REMOVE_ITEM UNIT_TESTS ship_streamer.cpp)

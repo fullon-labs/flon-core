@@ -2532,7 +2532,7 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
       if (auto q=d.find<quantum_permission_object,by_qs_level>(permission_level{perm->owner,perm->name})) {
          fc::mutable_variant_object v;
          v("mode",q->mode==2?"quantum_only":q->mode==1?"transition":"legacy")
-          ("generation",std::to_string(q->generation));
+          ("generation",std::to_string(q->generation))("approval_generation",std::to_string(q->approval_generation));
          if(q->mode) v("algorithm","ML-DSA-65")("epoch",std::to_string(q->epoch))
                       ("key_policy",q->policy?"reuse_until_rotation":"rotate_per_transaction")
                       ("current_public_key",fc::base64_encode(reinterpret_cast<const char*>(q->key.data()),q->key.size()));

@@ -1018,6 +1018,42 @@ retain their original format. Do not rely on an old backup to restore a key
 generated after that backup. Run `python3 tests/qsa_wallet_e2e.py BUILD_DIR`
 with matching funod, fuwal and fucli binaries to exercise a disposable chain.
 
+**Wallet durability.** Creating the first new PQ key converts the encrypted JSON wallet
+in place using an exclusive temporary file, fsync, atomic rename, and directory fsync.
+Existing V1 PQ seeds are included in that conversion. Subsequent keys use individual
+SQLite transactions with rollback journaling and synchronous EXTRA. Each seed is sealed
+under a random wallet key (AES-256-GCM-SIV); its binary public-key fingerprint is
+authenticated as associated data. The wallet key stays inside the password-encrypted
+metadata. The wallet database is not a plaintext seed export. Copy it for backup while
+fuwal is stopped cleanly, not while a writer or crash-recovery journal is active.
+Old fuwal binaries cannot read the converted wallet. Rehearse restore before migration.
+
+Binding and rotation require the destination key in an unlocked software wallet. fuwal
+tests the actual signer using a random challenge in the separate `FLON-QS-POP-v1`
+domain; no challenge, proof or current public key is added to ordinary transactions.
+Unsupported external signers fail closed. No key is auto-deleted. Only after irreversible
+confirmation, reconciliation of all permissions/chains using the key, and a verified
+backup should the operator explicitly run `wallet remove_key PUBLIC_KEY`. Removal
+does not purge existing backups or establish forensic erasure.
+
+**Rollout order.** This development revision changes the feature digest and writes QSA
+snapshot version 10. Do not mix with previously activated experimental v9 chains;
+use a fresh test chain (pre-activation v8 snapshots remain supported). Stage matching
+node and system-contract binaries before activation. Activate the node feature first
+to enable the new WASM imports, then update flon.msig before migrating permissions.
+During that window the old reference msig cannot count migrated levels with the legacy
+authorization query. The new contract treats untagged votes as generation zero and
+revalidates each provided vote at execution. Rotations do not advance approval generation.
+Neither build nor test deploys anything to a public chain.
+
+The default E2E uses the real preactivation requirement; `--fast` selects the isolated
+producer-scheduling shortcut. Pass `--msig DIR` with the freshly built flon.msig
+WASM/ABI for the actual proposal cutover test. Add `--old-msig DIR` with the previous
+WASM/ABI to create and approve proposals before the contract upgrade; the test keeps
+their table rows across deployment. Use `--cdt PATH_TO_CDT_CPP` if CDT is not on PATH.
+Exercise storage faults and measure
+local insertion latency with `python3 tests/qsa_wallet_storage.py PATH_TO_FUWAL --count 10000`.
+
 ## 23. References
 
 - [NIST FIPS 204: Module-Lattice-Based Digital Signature Standard](https://doi.org/10.6028/NIST.FIPS.204)

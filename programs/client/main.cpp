@@ -3163,7 +3163,8 @@ int main( int argc, char** argv ) {
       prompt_for_wallet_password(wallet_pw, wallet_name);
       public_key_type pubkey;
       try {
-         pubkey = public_key_type( wallet_rm_key_str );
+         if(wallet_rm_key_str.size()!=2604) pubkey = public_key_type( wallet_rm_key_str );
+         else FC_ASSERT(fc::base64_decode(wallet_rm_key_str).size()==1952,"Invalid ML-DSA-65 key");
       } catch (...) {
          EOS_THROW(public_key_type_exception, "Invalid public key: ${public_key}", ("public_key", wallet_rm_key_str))
       }
@@ -3365,6 +3366,8 @@ int main( int argc, char** argv ) {
          if (op == "bind") {
             FC_ASSERT(mode == "legacy" && (qs_policy == "reuse" || qs_policy == "strict"));
             chain::qs_bind bind{level,generation,1,0,decode_key(qs_public),uint8_t(qs_policy == "reuse")};
+            FC_ASSERT(call(wallet_url,wallet_func_base + "/prove_quantum_key",qs_public).as_bool(),
+                      "Destination key possession not confirmed");
             tx.actions.emplace_back(vector{level},config::system_account_name,name("bindqs"),fc::raw::pack(bind));
          } else {
             FC_ASSERT(mode == (op == "finalize" ? "transition" : "quantum_only"), "Wrong migration phase");

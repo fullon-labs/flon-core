@@ -17,6 +17,7 @@ namespace wallet {
 class wallet_manager {
 public:
    wallet_manager();
+   bool prove_quantum_key(const std::string&);
    wallet_manager(const wallet_manager&) = delete;
    wallet_manager(wallet_manager&&) = delete;
    wallet_manager& operator=(const wallet_manager&) = delete;

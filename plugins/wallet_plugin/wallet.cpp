@@ -17,9 +17,13 @@
 #include <fc/scoped_exit.hpp>
 #include <openssl/rand.h>
 #include <openssl/mem.h>
+#include <openssl/aead.h>
+#include "wallet_storage.hpp"
 
 extern "C" int flon_wallet_expand(uint8_t*, uint8_t*, const uint8_t*);
 extern "C" int flon_wallet_sign(uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*);
+extern "C" int flon_wallet_sign_possession(uint8_t*,const uint8_t*,const uint8_t*,const uint8_t*);
+extern "C" int flon_wallet_verify_possession(const uint8_t*,const uint8_t*,const uint8_t*);
 #include <fc/crypto/hex.hpp>
 
 #include <boost/range/adaptor/map.hpp>
@@ -39,6 +43,7 @@ namespace detail {
 using seed_type = std::array<uint8_t, 32>;
 using seeds = std::map<string, seed_type>;
 static const auto qs_wallet_marker = fc::sha512::hash(std::string("FLON encrypted wallet ML-DSA v1"));
+static const auto store_marker = fc::sha512::hash(std::string("FLON encrypted wallet store v2"));
 
 template<size_t N> struct secret {
    std::array<uint8_t,N> bytes{};
@@ -74,6 +79,48 @@ class soft_wallet_impl
       }
 
 public:
+   bool incremental = false;
+   secret<32> store_key;
+
+   fc::sha256 fingerprint(const string& id) const {
+      FC_ASSERT(id.size()==2604,"Expected ML-DSA-65 public key");
+      auto pk=fc::base64_decode(id);
+      FC_ASSERT(pk.size()==1952 && fc::base64_encode(pk)==id,"Invalid ML-DSA-65 public key");
+      return fc::sha256::hash(pk.data(),pk.size());
+   }
+   void seed_record(storage::database& db,const string& id,const seed_type& seed) {
+      auto fp=fingerprint(id);
+      std::array<uint8_t,60> record; // nonce || encrypted seed || authentication tag
+      FC_ASSERT(RAND_bytes(record.data(),12)==1);
+      auto ctx=EVP_AEAD_CTX_new(EVP_aead_aes_256_gcm_siv(),store_key.bytes.data(),32,16);
+      FC_ASSERT(ctx);
+      auto cleanup=fc::make_scoped_exit([&]{EVP_AEAD_CTX_free(ctx);});
+      size_t n=0;
+      FC_ASSERT(EVP_AEAD_CTX_seal(ctx,record.data()+12,&n,48,record.data(),12,seed.data(),32,
+                                 reinterpret_cast<const uint8_t*>(fp.data()),32) && n==48);
+      db.put("INSERT INTO seeds VALUES(?,?)",fp.data(),32,record.data(),record.size());
+   }
+   bool read_seed(const string& id,seed_type& out) {
+      if(!incremental) {
+         auto it=_seeds.find(id);
+         if(it==_seeds.end()) return false;
+         out=it->second;
+         return true;
+      }
+      auto fp=fingerprint(id);
+      storage::database db(_wallet_filename);
+      auto record=db.get("SELECT payload FROM seeds WHERE id=?",fp.data(),32);
+      if(record.empty()) return false;
+      FC_ASSERT(record.size()==60);
+      auto ctx=EVP_AEAD_CTX_new(EVP_aead_aes_256_gcm_siv(),store_key.bytes.data(),32,16);
+      FC_ASSERT(ctx);
+      auto cleanup=fc::make_scoped_exit([&]{EVP_AEAD_CTX_free(ctx);});
+      auto p=reinterpret_cast<const uint8_t*>(record.data());
+      size_t n=0;
+      FC_ASSERT(EVP_AEAD_CTX_open(ctx,out.data(),&n,32,p,12,p+12,48,
+                                 reinterpret_cast<const uint8_t*>(fp.data()),32) && n==32,"Wallet seed authentication failed");
+      return true;
+   }
    soft_wallet& self;
    soft_wallet_impl( soft_wallet& s, const wallet_data& initial_data )
       : self( s )
@@ -90,7 +137,9 @@ public:
       fc::sha512 first;
       fc::raw::unpack(stream, first);
       bool extended = first == qs_wallet_marker;
-      if (extended) fc::raw::unpack(stream, first);
+      bool store = first == store_marker;
+      FC_ASSERT(store == incremental,"Wallet format mismatch");
+      if (extended || store) fc::raw::unpack(stream, first);
       FC_ASSERT(first == pw);
       if (!install) return;
       decltype(_keys) keys;
@@ -98,6 +147,7 @@ public:
       auto cleanup = fc::make_scoped_exit([&]{ clear_seeds(loaded); });
       fc::raw::unpack(stream, keys);
       if (extended) fc::raw::unpack(stream, loaded);
+      if (store) fc::raw::unpack(stream,store_key.bytes);
       FC_ASSERT(!stream.remaining());
       _keys.swap(keys);
       _seeds.swap(loaded);
@@ -109,10 +159,12 @@ public:
       if( !is_locked() )
       {
          auto write = [&](auto& out) {
-            if (!_seeds.empty()) fc::raw::pack(out, qs_wallet_marker);
+            if (incremental) fc::raw::pack(out,store_marker);
+            else if (!_seeds.empty()) fc::raw::pack(out, qs_wallet_marker);
             fc::raw::pack(out, _checksum);
             fc::raw::pack(out, _keys);
-            if (!_seeds.empty()) fc::raw::pack(out, _seeds);
+            if (incremental) fc::raw::pack(out,store_key.bytes);
+            else if (!_seeds.empty()) fc::raw::pack(out, _seeds);
          };
          fc::datastream<size_t> size;
          write(size);
@@ -209,6 +261,19 @@ public:
    //          account, false otherwise (but it is removed either way)
    bool remove_key(string key)
    {
+      if(key.size()==2604) {
+         if(incremental) {
+            auto fp=fingerprint(key);
+            storage::database db(_wallet_filename);
+            db.put("DELETE FROM seeds WHERE id=?",fp.data(),32);
+         } else {
+            auto it=_seeds.find(key);
+            EOS_ASSERT(it!=_seeds.end(),chain::key_nonexistent_exception,"Key not in wallet");
+            OPENSSL_cleanse(it->second.data(),it->second.size());
+            _seeds.erase(it);
+         }
+         return true;
+      }
       public_key_type pub(key);
       auto itr = _keys.find(pub);
       if( itr != _keys.end() ) {
@@ -231,7 +296,33 @@ public:
          FC_ASSERT(RAND_bytes(seed.bytes.data(),32) == 1);
          FC_ASSERT(flon_wallet_expand(pk.data(), sk.bytes.data(), seed.bytes.data()) == 0);
          auto id = fc::base64_encode(pk);
-         FC_ASSERT(_seeds.emplace(id, seed.bytes).second);
+         if(incremental) {
+            storage::database db(_wallet_filename);
+            seed_record(db,id,seed.bytes);
+         } else {
+            FC_ASSERT(RAND_bytes(store_key.bytes.data(),32)==1);
+            auto prior=_wallet;
+            incremental=true;
+            try {
+               encrypt_keys();
+               storage::replace(_wallet_filename,[&](int,const auto& tmp){
+                  storage::database db(tmp);
+                  db.exec("BEGIN IMMEDIATE");
+                  db.exec("CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK(id=1),payload BLOB NOT NULL)");
+                  db.exec("CREATE TABLE seeds(id BLOB PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID");
+                  db.put("INSERT INTO meta VALUES(1,?)",_wallet.cipher_keys.data(),_wallet.cipher_keys.size());
+                  for(const auto& [pub,old]:_seeds) seed_record(db,pub,old);
+                  seed_record(db,id,seed.bytes);
+                  db.exec("COMMIT");
+               });
+            } catch(...) {
+               // rename may already have succeeded if directory fsync failed.
+               incremental=storage::database_file(_wallet_filename);
+               if(!incremental) _wallet=std::move(prior);
+               throw;
+            }
+            clear_seeds(_seeds);
+         }
          return id;
       }
       if(key_type == "K1")
@@ -255,7 +346,13 @@ public:
       if( ! std::filesystem::exists( wallet_filename ) )
          return false;
 
-      _wallet = fc::json::from_file( wallet_filename ).as< wallet_data >();
+      incremental=storage::database_file(wallet_filename);
+      if(incremental) {
+         storage::database db(wallet_filename);
+         _wallet.cipher_keys=db.get("SELECT payload FROM meta WHERE id=1");
+         FC_ASSERT(!_wallet.cipher_keys.empty(),"Missing wallet metadata");
+         _wallet_filename=wallet_filename;
+      } else _wallet = fc::json::from_file( wallet_filename ).as< wallet_data >();
 
       return true;
    }
@@ -276,31 +373,11 @@ public:
 
       wlog( "saving wallet to file ${fn}", ("fn", wallet_filename) );
 
-      string data = fc::json::to_pretty_string( _wallet );
-      try
-      {
-         enable_umask_protection();
-         //
-         // Parentheses on the following declaration fails to compile,
-         // due to the Most Vexing Parse.  Thanks, C++
-         //
-         // http://en.wikipedia.org/wiki/Most_vexing_parse
-         //
-         ofstream outfile{ wallet_filename };
-         if (!outfile) {
-            elog("Unable to open file: ${fn}", ("fn", wallet_filename));
-            EOS_THROW(wallet_exception, "Unable to open file: ${fn}", ("fn", wallet_filename));
-         }
-         outfile.write( data.c_str(), data.length() );
-         outfile.flush();
-         outfile.close();
-         disable_umask_protection();
-      }
-      catch(...)
-      {
-         disable_umask_protection();
-         throw;
-      }
+      if(incremental) {
+         FC_ASSERT(wallet_filename==_wallet_filename,"Use wallet backup for a different destination");
+         storage::database db(wallet_filename);
+         db.put("REPLACE INTO meta VALUES(1,?)",_wallet.cipher_keys.data(),_wallet.cipher_keys.size());
+      } else storage::save_json(wallet_filename,fc::json::to_pretty_string(_wallet));
    }
 
    string                                  _wallet_filename;
@@ -357,7 +434,7 @@ bool soft_wallet::remove_key(string key)
 
    if( my->remove_key(key) )
    {
-      save_wallet_file();
+      if(!(my->incremental && key.size()==2604)) save_wallet_file();
       return true;
    }
    return false;
@@ -368,7 +445,7 @@ string soft_wallet::create_key(string key_type)
    EOS_ASSERT(!is_locked(), wallet_locked_exception, "Unable to create key on a locked wallet");
 
    string ret = my->create_key(key_type);
-   save_wallet_file();
+   if(key_type!="ML-DSA-65") save_wallet_file(); // PQ creation commits its own record
    return ret;
 }
 
@@ -406,6 +483,7 @@ void soft_wallet::lock()
 
    my->_keys.clear();
    detail::clear_seeds(my->_seeds);
+   OPENSSL_cleanse(my->store_key.bytes.data(),32);
    my->_checksum = fc::sha512();
 } FC_CAPTURE_AND_RETHROW() }
 
@@ -427,12 +505,12 @@ void soft_wallet::check_password(string password)
 
 std::optional<signature_type> soft_wallet::try_sign_quantum(const digest_type& digest, const string& id) {
    if (is_locked()) return {};
-   auto it = my->_seeds.find(id);
-   if (it == my->_seeds.end()) return {};
+   detail::secret<32> seed;
+   if (!my->read_seed(id,seed.bytes)) return {};
    detail::secret<4032> sk;
    detail::secret<32> rnd;
    std::array<uint8_t,1952> pk;
-   FC_ASSERT(flon_wallet_expand(pk.data(), sk.bytes.data(), it->second.data()) == 0);
+   FC_ASSERT(flon_wallet_expand(pk.data(), sk.bytes.data(), seed.bytes.data()) == 0);
    FC_ASSERT(fc::base64_encode(pk) == id);
    FC_ASSERT(RAND_bytes(rnd.bytes.data(),32) == 1);
    fc::crypto::quantum_signature sig;
@@ -440,6 +518,21 @@ std::optional<signature_type> soft_wallet::try_sign_quantum(const digest_type& d
    FC_ASSERT(flon_wallet_sign(sig.bytes.data(), reinterpret_cast<const uint8_t*>(digest.data()),
                               sk.bytes.data(), rnd.bytes.data()) == 0);
    return signature_type(std::move(sig));
+}
+
+bool soft_wallet::prove_quantum_key(const string& id) {
+   if(is_locked()) return false;
+   detail::secret<32> seed,rnd;
+   if(!my->read_seed(id,seed.bytes)) return false;
+   detail::secret<4032> sk;
+   std::array<uint8_t,1952> pk;
+   std::array<uint8_t,32> challenge;
+   std::array<uint8_t,3309> signature;
+   FC_ASSERT(flon_wallet_expand(pk.data(),sk.bytes.data(),seed.bytes.data())==0 && fc::base64_encode(pk)==id);
+   FC_ASSERT(RAND_bytes(challenge.data(),32)==1 && RAND_bytes(rnd.bytes.data(),32)==1);
+   FC_ASSERT(flon_wallet_sign_possession(signature.data(),challenge.data(),sk.bytes.data(),rnd.bytes.data())==0);
+   FC_ASSERT(flon_wallet_verify_possession(pk.data(),challenge.data(),signature.data()),"Key possession verification failed");
+   return true;
 }
 
 void soft_wallet::set_password( string password )

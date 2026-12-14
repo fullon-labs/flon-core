@@ -35,6 +35,7 @@ class quantum_permission_object
    uint8_t mode = 0, policy = 0; // mode: cancelled tombstone, transition, quantum only
    qs_key key{};
    block_timestamp_type last_rotated_at;
+   uint64_t approval_generation = 0;
 };
 struct by_qs_level;
 using quantum_permission_index = chainbase::shared_multi_index_container<
@@ -57,4 +58,4 @@ FC_REFLECT(eosio::chain::qs_claim, (level)(algorithm)(action)(generation)(epoch)
 FC_REFLECT(eosio::chain::qs_bind, (level)(expected_generation)(algorithm)(initial_epoch)(key)(policy))
 FC_REFLECT(eosio::chain::qs_target, (level)(expected_generation))
 FC_REFLECT(eosio::chain::quantum_permission_object,
-           (level)(generation)(epoch)(mode)(policy)(key)(last_rotated_at))
+           (level)(generation)(epoch)(mode)(policy)(key)(last_rotated_at)(approval_generation))

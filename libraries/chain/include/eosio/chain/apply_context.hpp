@@ -502,6 +502,9 @@ class apply_context {
       void exec();
       void execute_inline( action&& a );
       void execute_context_free_inline( action&& a );
+      // Only a generation-aware, successful reference-msig exec check may
+      // authorize its exact next inline actions (not a general permission grant).
+      std::vector<digest_type> checked_msig_actions;
       #ifdef ENABLE_DEFERRED_TRANSACTION
       void schedule_deferred_transaction( const uint128_t& sender_id, account_name payer, transaction&& trx, bool replace_existing );
       bool cancel_deferred_transaction( const uint128_t& sender_id, account_name sender );

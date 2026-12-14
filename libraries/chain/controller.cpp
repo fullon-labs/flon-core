@@ -1310,6 +1310,7 @@ struct controller_impl {
       } );
 
       set_activation_handler<builtin_protocol_feature_t::preactivate_feature>();
+      set_activation_handler<builtin_protocol_feature_t::quantum_authorization>();
       #ifdef ENABLE_DEFERRED_TRANSACTION
       set_activation_handler<builtin_protocol_feature_t::replace_deferred>();
       #endif//ENABLE_DEFERRED_TRANSACTION
@@ -6260,6 +6261,14 @@ const my_finalizers_t& controller::get_node_finalizers() const {
 }
 
 /// Protocol feature activation handlers:
+
+template<>
+void controller_impl::on_activation<builtin_protocol_feature_t::quantum_authorization>() {
+   db.modify(db.get<protocol_state_object>(), [&](auto& ps) {
+      add_intrinsic_to_whitelist(ps.whitelisted_intrinsics, "get_approval_generation");
+      add_intrinsic_to_whitelist(ps.whitelisted_intrinsics, "check_msig_authorization");
+   });
+}
 
 template<>
 void controller_impl::on_activation<builtin_protocol_feature_t::preactivate_feature>() {

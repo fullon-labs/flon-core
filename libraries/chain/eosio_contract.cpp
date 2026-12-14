@@ -1,4 +1,5 @@
 #include <eosio/chain/eosio_contract.hpp>
+#include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/chain/contract_table_objects.hpp>
 
 #include <eosio/chain/controller.hpp>
@@ -358,6 +359,18 @@ void apply_eosio_deleteauth(apply_context& context) {
    }
 
    authorization.remove_permission( permission, context.trx_context.is_transient() );
+
+   if (context.control.is_builtin_activated(builtin_protocol_feature_t::quantum_authorization)) {
+      permission_level level{remove.account, remove.permission};
+      if (auto q = db.find<quantum_permission_object, by_qs_level>(level)) {
+         EOS_ASSERT(q->approval_generation != UINT64_MAX, action_validate_exception, "approval generation exhausted");
+         db.modify(*q, [](auto& row) { ++row.approval_generation; });
+      } else {
+         // Keep identity history across delete/recreate, even for an unbound permission.
+         context.add_ram_usage(remove.account, 2024 + 2 * config::overhead_per_row_per_index_ram_bytes);
+         db.create<quantum_permission_object>([&](auto& row) { row.level = level; row.approval_generation = 1; });
+      }
+   }
 
    context.add_ram_usage( remove.account, -old_size );
 

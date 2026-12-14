@@ -136,7 +136,7 @@ void apply_eosio_bindqs(apply_context &ctx) {
    if (row)
       ctx.db.modify(*row, install);
    else {
-      ctx.add_ram_usage(a.level.actor, 2016 + 2 * config::overhead_per_row_per_index_ram_bytes);
+      ctx.add_ram_usage(a.level.actor, 2024 + 2 * config::overhead_per_row_per_index_ram_bytes);
       ctx.db.create<quantum_permission_object>([&](auto &r) {
          r.level = a.level;
          install(r);
@@ -169,6 +169,7 @@ void apply_eosio_finalizeqs(apply_context &ctx) {
    ctx.db.modify(*row, [](auto &r) {
       advance(r.generation);
       r.mode = 2;
+      advance(r.approval_generation);
    });
 }
 } // namespace eosio::chain

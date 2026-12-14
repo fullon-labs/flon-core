@@ -1,4 +1,5 @@
 #include <eosio/chain/application.hpp>
+#include <fc/crypto/base64.hpp>
 #include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/wallet_plugin/wallet_manager.hpp>
 #include <eosio/wallet_plugin/wallet.hpp>
@@ -249,6 +250,15 @@ wallet_manager::sign_transaction(const chain::signed_transaction& txn, const fla
    return stxn;
 }
 
+bool wallet_manager::prove_quantum_key(const std::string& id) {
+   check_timeout();
+   for(const auto& entry:wallets) {
+      auto soft=dynamic_cast<soft_wallet*>(entry.second.get());
+      if(soft && soft->prove_quantum_key(id)) return true;
+   }
+   EOS_THROW(chain::wallet_missing_pub_key_exception,"Destination key not found in unlocked software wallets");
+}
+
 chain::signed_transaction wallet_manager::sign_quantum_transaction(const chain::signed_transaction& tx,
       const string& pk, const chain::chain_id_type& id) {
    check_timeout();
@@ -267,6 +277,7 @@ chain::signed_transaction wallet_manager::sign_quantum_transaction(const chain::
    }), "Claim permission not declared");
    for (const auto& sig : tx.signatures) FC_ASSERT(!sig.quantum(), "Already quantum signed");
    auto digest = chain::qs_digest(tx.sig_digest(id, tx.context_free_data), claim);
+   if(claim.next) prove_quantum_key(fc::base64_encode(*claim.next));
    for (const auto& entry : wallets) {
       auto soft = dynamic_cast<soft_wallet*>(entry.second.get());
       if (soft) if (auto sig = soft->try_sign_quantum(digest, pk)) {
