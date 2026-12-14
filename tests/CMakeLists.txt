@@ -6,6 +6,18 @@ if(UNIX)
            $<TARGET_FILE:${KEY_STORE_EXECUTABLE_NAME}>)
   add_test(NAME qsa_wallet_cutover COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/qsa_wallet_e2e.py
            ${CMAKE_BINARY_DIR} --msig ${CMAKE_BINARY_DIR}/unittests/system_contracts/flon.msig --cdt ${CDT_ROOT}/bin/cdt-cpp)
+  set(QSA_RWID_CONTRACTS "" CACHE PATH "RWID build/contracts directory for the real recovery-order integration test")
+  if(QSA_RWID_CONTRACTS)
+    foreach(contract rwid.dao rwid.owner)
+      foreach(ext wasm abi)
+        if(NOT EXISTS "${QSA_RWID_CONTRACTS}/${contract}/${contract}.${ext}")
+          message(FATAL_ERROR "Missing RWID fixture: ${contract}.${ext}")
+        endif()
+      endforeach()
+    endforeach()
+    add_test(NAME qsa_rwid_recovery COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/qsa_wallet_e2e.py
+             ${CMAKE_BINARY_DIR} --rwid ${QSA_RWID_CONTRACTS} --cdt ${CDT_ROOT}/bin/cdt-cpp)
+  endif()
 endif()
 
 file(GLOB UNIT_TESTS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*.cpp")

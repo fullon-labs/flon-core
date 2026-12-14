@@ -11,6 +11,8 @@ import tempfile
 import time
 import urllib.request
 import argparse
+import hashlib
+import http.client
 
 
 def port():
@@ -48,12 +50,17 @@ def daemon(args, log):
                 proc.wait()
 
 
-def run(build, root, fast=False, msig=None, old_msig=None, cdt=None):
+def run(build, root, fast=False, msig=None, old_msig=None, cdt=None, rwid=None):
     cli, node, wallet = [build / "programs" / d / n for d, n in
                          [("client", "fucli"), ("node", "funod"), ("wallet", "fuwal")]]
     bios = Path(__file__).resolve().parents[1] / "libraries/testing/contracts/sys.bios"
     boot = bios.parent/"sys.boot"
-    if msig:
+    dao = rwid/"rwid.dao" if rwid else root
+    if not rwid:
+        subprocess.run([cdt or "cdt-cpp","-abigen","-contract","rwid.dao","-o",root/"rwid.dao.wasm",
+                        Path(__file__).resolve().parent/"contracts/qsa_rwid_registry.cpp"],check=True,cwd=root)
+    pin=hashlib.sha256((dao/"rwid.dao.wasm").read_bytes()).hexdigest()
+    if not fast:
         # The checked-in bootstrap fixture predates setpriv. Compile the source
         # into the private test directory instead of changing the shipped WASM.
         subprocess.run([cdt or "cdt-cpp","-abigen","-contract","sys.boot","-o",root/"sys.boot.wasm",
@@ -93,7 +100,9 @@ def run(build, root, fast=False, msig=None, old_msig=None, cdt=None):
                  "--enable-stale-production", "--plugin", "eosio::producer_api_plugin",
                  "--plugin", "eosio::chain_api_plugin", "--chain-state-db-size-mb", "128",
                  "--chain-state-db-guard-size-mb", "4", "--resource-monitor-not-shutdown-on-threshold-exceeded"]
-    wallet_args = [wallet, "--config-dir", root/"wallet", "--data-dir", root/"wallet", "--unix-socket-path", sock]
+    node_args += ["--qsa-rwid-dao","rwid.dao","--qsa-rwid-code-hash",pin]
+    wallet_args = [wallet, "--config-dir", root/"wallet", "--data-dir", root/"wallet", "--unix-socket-path", sock,
+                   "--qsa-rwid-node",url]
     feature = "QUANTUM_SAFE_AUTHORIZATION_V1"
     level = "flon@active"
     with daemon(wallet_args, root/"wallet.log") as w:
@@ -157,6 +166,74 @@ def run(build, root, fast=False, msig=None, old_msig=None, cdt=None):
         # Native setabi installs the ABI for the ordinary test action.
         command("set", "abi", "flon", str(bios/"sys.bios.abi"))
         command("create", "account", "flon", "strictacct", public)
+        def preflight(account, perm="active"):
+            return rpc("chain/qsa_rwid_preflight",{"actor":account,"permission":perm})["decision"]
+        def push(code, act, args, auth, fail=False):
+            return command("push","action",code,act,json.dumps(args),"-p",auth,"-t","false",fail=fail)
+        assert preflight("strictacct")=="registry_unverified"
+        command("quantum","bind","strictacct@active",k1,fail=True)
+        for a in ("rwid.dao","rwid.owner"):
+            command("create","account","flon",a,public)
+        command("set","contract","rwid.dao",str(dao),"rwid.dao.wasm","rwid.dao.abi")
+        assert preflight("strictacct")=="registry_uninitialized"
+        push("rwid.dao","init",[70,"rwid.owner"],"rwid.dao")
+        assert preflight("strictacct")=="clear"
+        if rwid:
+            target="recoveracct"
+            command("create","account","flon",target,public)
+            direct={"threshold":1,"keys":[{"key":public,"weight":1}],"accounts":[],"waits":[]}
+            command("set","account","permission",target,"orders",json.dumps(direct),"active","-p",target+"@active")
+            command("create","account","flon","rwid.admin",public)
+            command("set","contract","rwid.owner",str(rwid/"rwid.owner"),"rwid.owner.wasm","rwid.owner.abi")
+            push("rwid.owner","init",["rwid.dao","0.0000 FLON"],"rwid.owner")
+            for a in ("rwid.dao","rwid.owner"):
+                command("set","account","permission",a,"active","--add-code","-p",a+"@owner")
+            # Existing in-flight migration: enroll recovery after the initially clear bind.
+            unsigned=json.loads(command("quantum","bind",target+"@active",k1,"--policy","reuse","-d"))
+            unsigned["signatures"]=[]
+            submit("bind",target+"@active",k1,"--policy","reuse")
+            push("rwid.dao","addauditconf",["strictacct","mail",
+                 ["0.0000 FLON","test","","",1,True,True,"running"]],"rwid.dao")
+            push("rwid.dao","addregauth",[target,"strictacct"],target)
+            push("rwid.dao","checkauth",["strictacct",target],"strictacct")
+            assert preflight(target)=="recovery_dependency"
+            push("rwid.dao","refreshactive",["rwid.admin",[[target,public]]],"rwid.admin")
+            # RWID may now issue updateauth via the delegated owner.
+            owner={"threshold":1,"keys":[],"accounts":[{"permission":{"actor":"rwid.owner","permission":"active"},"weight":1}],"waits":[]}
+            command("set","account","permission",target,"owner",json.dumps(owner),"-p",target+"@owner")
+            priv2,pub2=[s.split(": ")[1] for s in command("create","key","--to-console").splitlines()]
+            push("rwid.dao","createorder",[1,"strictacct",target,False,0,["public_key",pub2]],"strictacct")
+            assert preflight(target)=="pending_recovery"
+            assert preflight(target,"orders")=="clear"
+            push("rwid.dao","setscore",["strictacct",target,1,1],"strictacct",fail=True)
+            assert preflight(target)=="pending_recovery"
+            submit("cancel",target+"@active")
+            command("quantum","bind",target+"@active",k1,fail=True)
+            # A caller bypassing fucli still cannot obtain a transaction signature.
+            class WalletHTTP(http.client.HTTPConnection):
+                def connect(self):
+                    self.sock=socket.socket(socket.AF_UNIX)
+                    self.sock.settimeout(4)
+                    self.sock.connect(str(sock))
+            c=WalletHTTP("localhost")
+            try:
+                c.request("POST","/v1/wallet/sign_transaction",
+                          json.dumps([unsigned,[public],rpc("chain/get_info")["chain_id"]]))
+                response=c.getresponse()
+                assert response.status>=400 and b"pending_recovery" in response.read()
+            finally:
+                c.close()
+            push("rwid.dao","setscore",["strictacct",target,1,1],"strictacct")
+            rows=rpc("chain/get_table_rows",{"code":"rwid.dao","scope":"rwid.dao","table":"recorders","json":True})["rows"]
+            assert rows[0]["status"]=="finished"
+            perms=rpc("chain/get_account",{"account_name":target})["permissions"]
+            assert pub2 in [k["key"] for p in perms if p["perm_name"]=="active" for k in p["required_auth"]["keys"]]
+            command("wallet","import","--private-key",stdin=priv2+"\n")
+            recovered=json.loads(command("push","action","flon","linkauth",json.dumps([target,"flon","reqauth","orders"]),
+                                         "-p",target+"@active","-d","-j","--skip-sign"))
+            signed=json.loads(command("sign",json.dumps(recovered),"--public-key",pub2))
+            command("push","transaction",json.dumps(signed),"--skip-sign","-t","false")
+            assert preflight(target)=="recovery_dependency"
         unknown=base64.b64encode(os.urandom(1952)).decode()
         command("quantum","bind",level,unknown,fail=True)
         voter={"actor":"flon","permission":"active"}
@@ -180,6 +257,7 @@ def run(build, root, fast=False, msig=None, old_msig=None, cdt=None):
             msig_push("approve",["strictacct","delayed",proposer],"strictacct@active")
         submit("bind", level, k1, "--policy", "reuse")
         assert state("active")["mode"] == "transition"
+        pending_cancel=json.loads(command("quantum","cancel",level,"-d"))
         dual = json.loads(command("quantum", "finalize", level, "-d"))
         assert [s.split("_")[1] for s in dual["signatures"]] == ["K1","MLDSA65"]
         def rejected(tx):
@@ -188,6 +266,8 @@ def run(build, root, fast=False, msig=None, old_msig=None, cdt=None):
             rejected(dict(dual, signatures=[signature]))
         assert state("active")["mode"] == "transition"
         submit("finalize", level)
+        command("quantum","cancel",level,fail=True)
+        rejected(pending_cancel)
         assert state("active")["mode"] == "quantum_only"
         assert int(state("active")["approval_generation"]) == 1
         if msig:
@@ -241,13 +321,14 @@ if __name__ == "__main__":
     parser.add_argument("--msig",type=Path,help="directory with rebuilt flon.msig.wasm and ABI")
     parser.add_argument("--old-msig",type=Path,help="also exercise in-place upgrade of pre-cutover approvals")
     parser.add_argument("--cdt",help="path to cdt-cpp for the bootstrap contract fixture")
+    parser.add_argument("--rwid",type=Path,help="artifact root containing real rwid.dao and rwid.owner directories")
     args=parser.parse_args()
     assert not (args.fast and args.msig)
     assert not args.old_msig or args.msig
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="flon-qs-", dir="/tmp") as tmp:
         try:
-            run(args.build.resolve(), Path(tmp),args.fast,args.msig,args.old_msig,args.cdt)
+            run(args.build.resolve(), Path(tmp),args.fast,args.msig,args.old_msig,args.cdt,args.rwid.resolve() if args.rwid else None)
         except Exception:
             # Only diagnostics from the node, never wallet RPC payloads.
             path = Path(tmp)/"node.log"
@@ -258,3 +339,5 @@ if __name__ == "__main__":
                         print(line[:400], file=sys.stderr)
             raise
     print("PASS: persisted wallet, dual migration, signature-only reuse, rotation, independent strict permission")
+    if args.rwid:
+        print("PASS: pending RWID order denied, transition cancelled, same order completed and restored key signed; finalized cancellation rejected")

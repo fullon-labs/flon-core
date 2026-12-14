@@ -19,6 +19,8 @@ wallet_manager& wallet_plugin::get_wallet_manager() {
 
 void wallet_plugin::set_program_options(options_description& cli, options_description& cfg) {
    cfg.add_options()
+         ("qsa-rwid-node", bpo::value<std::string>(),
+          "Trusted local chain API for bindqs preflight, e.g. http://127.0.0.1:8888. Missing means refuse bindings.")
          ("wallet-dir", bpo::value<std::filesystem::path>()->default_value("."),
           "The path of the wallet files (absolute path or relative to application data dir)")
          ("unlock-timeout", bpo::value<int64_t>()->default_value(900),
@@ -32,6 +34,8 @@ void wallet_plugin::plugin_initialize(const variables_map& options) {
    ilog("initializing wallet plugin");
    try {
       wallet_manager_ptr = std::make_unique<wallet_manager>();
+      if(options.count("qsa-rwid-node"))
+         wallet_manager_ptr->set_rwid_node(options.at("qsa-rwid-node").as<std::string>());
 
       if (options.count("wallet-dir")) {
          auto dir = options.at("wallet-dir").as<std::filesystem::path>();

@@ -1,5 +1,6 @@
 #include <eosio/chain/application.hpp>
 #include <fc/crypto/base64.hpp>
+#include <fc/network/http/http_client.hpp>
 #include <eosio/chain/quantum_authorization.hpp>
 #include <eosio/wallet_plugin/wallet_manager.hpp>
 #include <eosio/wallet_plugin/wallet.hpp>
@@ -225,9 +226,29 @@ string wallet_manager::create_key(const std::string& name, const std::string& ke
    return w->create_key(upper_key_type);
 }
 
+void wallet_manager::set_rwid_node(const std::string& base) {
+   fc::url url(base);
+   FC_ASSERT(url.proto()=="http" && url.host() && *url.host()=="127.0.0.1" &&
+             base=="http://127.0.0.1:"+std::to_string(url.port().value_or(0)) && url.port().value_or(0),
+             "qsa-rwid-node must be a trusted http://127.0.0.1:PORT endpoint");
+   rwid_node=base;
+}
+
 chain::signed_transaction
 wallet_manager::sign_transaction(const chain::signed_transaction& txn, const flat_set<public_key_type>& keys, const chain::chain_id_type& id) {
    check_timeout();
+   for(const auto& a:txn.actions) if(a.account==chain::config::system_account_name && a.name=="bindqs"_n) {
+      FC_ASSERT(!rwid_node.empty(),"RWID preflight unavailable: configure qsa-rwid-node");
+      auto bind=fc::raw::unpack<chain::qs_bind>(a.data);
+      FC_ASSERT(fc::raw::pack(bind)==a.data,"Noncanonical bindqs");
+      FC_ASSERT(txn.actions.size()==1 && a.authorization.size()==1 && a.authorization.front()==bind.level);
+      fc::http_client client;
+      auto result=client.post_sync(fc::url(rwid_node+"/v1/chain/qsa_rwid_preflight"),bind.level,
+                                   fc::time_point::now()+fc::seconds(2));
+      FC_ASSERT(result["chain_id"].as<chain::chain_id_type>()==id &&
+                result["level"].as<chain::permission_level>()==bind.level && result["decision"].as_string()=="clear",
+                "RWID migration refused: ${d}",("d",result["decision"]));
+   }
    chain::signed_transaction stxn(txn);
 
    for (const auto& pk : keys) {

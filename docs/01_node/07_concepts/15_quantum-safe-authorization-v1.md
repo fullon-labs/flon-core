@@ -1054,6 +1054,41 @@ their table rows across deployment. Use `--cdt PATH_TO_CDT_CPP` if CDT is not on
 Exercise storage faults and measure
 local insertion latency with `python3 tests/qsa_wallet_storage.py PATH_TO_FUWAL --count 10000`.
 
+### RWID V1 migration gate (off-chain signer policy)
+
+Before enabling bindings, the operator must identify the authoritative RWID DAO for the
+chain and independently review its deployed code and V1 table layout. Set
+`qsa-rwid-dao` and `qsa-rwid-code-hash` on the chain API and configure fuwal's
+`qsa-rwid-node = http://127.0.0.1:PORT` to a trusted local node. A missing registry
+is **unknown**, not an empty registry. Do not configure this single-registry V1 adapter
+for an installation with multiple registries or off-chain recovery commitments that
+are not represented there. Do not pin a test fixture on a production network.
+
+`POST /v1/chain/qsa_rwid_preflight` takes `{"actor":"alice","permission":"active"}`.
+It reads one node view, checks the configured code hash, initialized singleton and
+freshness, then tests V1 enrollment, pending registration, managed active authority,
+owner delegation, and the account/pending composite order index. Nonempty unresolved
+owner delegations are not clearance. V1 restores active via owner; an unrelated custom
+permission is not labelled protected solely because the account has an active recovery
+order. This is not a recursive dependency audit of other contract systems.
+
+Only `decision=clear` for the expected chain and permission permits signing. fucli
+checks the selected node; fuwal independently queries its configured node for every
+structured bind transaction, including direct wallet RPC calls. The node signer
+does not sign bindings. Failures do not disable ordinary signing or cancellation.
+This is not consensus: offline/private signers, digest-only signers and already signed
+transactions are outside the gate. Restrict signing RPCs to trusted clients. State can
+change after the check: recovery enrollment and migration operators must reconcile
+in-flight operations and wait for irreversibility before promising a final state.
+
+During transition, run `fucli quantum cancel alice@active` using the original legacy
+authority. It submits the current generation, not a reset by owner. Confirm the
+canonical permission is legacy again before resuming the recovery order. Cancellation
+does not delete an order, approve it, or reset the key after finalization. Run
+`tests/qsa_wallet_e2e.py BUILD --rwid /path/to/rwid.contracts/build/contracts`
+with Python to exercise the actual DAO and owner contracts (or configure
+`-DQSA_RWID_CONTRACTS=/path/to/rwid.contracts/build/contracts` for CTest).
+
 ## 23. References
 
 - [NIST FIPS 204: Module-Lattice-Based Digital Signature Standard](https://doi.org/10.6028/NIST.FIPS.204)

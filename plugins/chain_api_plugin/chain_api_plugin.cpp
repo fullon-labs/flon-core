@@ -3,6 +3,9 @@
 #include <eosio/http_plugin/macros.hpp>
 #include <fc/time.hpp>
 #include <fc/io/json.hpp>
+#include <eosio/chain/authorization_manager.hpp>
+#include <eosio/chain/account_object.hpp>
+#include <eosio/chain/contract_table_objects.hpp>
 
 namespace eosio {
 
@@ -22,8 +25,61 @@ public:
 chain_api_plugin::chain_api_plugin() = default;
 chain_api_plugin::~chain_api_plugin() = default;
 
-void chain_api_plugin::set_program_options(options_description&, options_description&) {}
-void chain_api_plugin::plugin_initialize(const variables_map&) {}
+void chain_api_plugin::set_program_options(options_description&, options_description& cfg) {
+   cfg.add_options()
+      ("qsa-rwid-dao", bpo::value<std::string>(), "Authoritative RWID V1 recovery registry")
+      ("qsa-rwid-code-hash", bpo::value<std::string>(), "Reviewed RWID DAO WASM SHA-256; a change blocks new QSA bindings");
+}
+void chain_api_plugin::plugin_initialize(const variables_map& opts) {
+   if(opts.count("qsa-rwid-dao")) rwid_dao = opts.at("qsa-rwid-dao").as<std::string>();
+   if(opts.count("qsa-rwid-code-hash")) rwid_code_hash = opts.at("qsa-rwid-code-hash").as<std::string>();
+}
+
+// Product policy only. All lookups run in one chain read context. The pinned
+// V1 schema's only recovery target is active, authorized by its owner.
+static const char* rwid_preflight(const chain::controller& ctl, chain::permission_level level,
+                                  const std::string& registry, const std::string& hash) {
+   using namespace chain;
+   const auto& am = ctl.get_authorization_manager();
+   am.get_permission(level);
+   if(registry.empty() || hash.empty()) return "registry_unconfigured";
+   name dao(registry);
+   const auto& db = ctl.db();
+   auto meta = db.find<account_metadata_object,by_name>(dao);
+   if(!meta || meta->code_hash == digest_type{} || meta->code_hash.str()!=hash) return "registry_unverified";
+   auto table = [&](name scope, name t) {
+      return db.find<table_id_object,by_code_scope_table>(boost::make_tuple(dao,scope,t));
+   };
+   auto row = [&](name scope, name t, uint64_t key) -> const key_value_object* {
+      auto tid = table(scope,t);
+      return tid ? db.find<key_value_object,by_scope_primary>(boost::make_tuple(tid->id,key)) : nullptr;
+   };
+   // V1 global singleton: threshold, last_order_id, owner contract.
+   auto global = row(dao,"global"_n,"global"_n.to_uint64_t());
+   if(!global || global->value.size()!=24) return "registry_uninitialized";
+   fc::datastream<const char*> stream(global->value.data(),global->value.size());
+   uint64_t threshold, last_order; name owner;
+   fc::raw::unpack(stream,threshold); fc::raw::unpack(stream,last_order); fc::raw::unpack(stream,owner);
+   if(!threshold || threshold>100 || owner.empty() || !db.find<account_object,by_name>(owner)) return "registry_uninitialized";
+   if(level.permission!=config::active_name && level.permission!=config::owner_name) return "clear";
+   auto orders = table(dao,"recorders"_n);
+   if(orders) {
+      // acctstatus is the third secondary index (CDT low nibble = 2).
+      auto idx = table(dao,name("recorders"_n.to_uint64_t() | 2));
+      // The first secondary (accountidx) shares the primary table id.
+      if(!idx || uint64_t(idx->count)*2!=orders->count) return "order_index_incomplete";
+      uint128_t key = (uint128_t(level.actor.to_uint64_t())<<64) | "pending"_n.to_uint64_t();
+      const auto& entries = db.get_index<index128_index,by_secondary>();
+      auto it = entries.lower_bound(boost::make_tuple(idx->id,key));
+      if(it!=entries.end() && it->t_id==idx->id && it->secondary_key==key) return "pending_recovery";
+   }
+   if(row(dao,"recauths"_n,level.actor.to_uint64_t()) || row(dao,"activeauths"_n,level.actor.to_uint64_t())
+      || table(level.actor,"regauths"_n) || level.actor==owner || level.actor==dao) return "recovery_dependency";
+   const auto& auth = am.get_permission({level.actor,config::owner_name}).auth;
+   for(const auto& a:auth.accounts) if(a.permission.actor==owner) return "recovery_dependency";
+   if(!auth.accounts.empty()) return "delegated_owner_unresolved";
+   return "clear";
+}
 
 // Only want a simple 'Invalid transaction id' if unable to parse the body
 template<>
@@ -129,6 +185,18 @@ void chain_api_plugin::plugin_startup() {
       CALL_WITH_400(chain, node, ro_api, chain_apis::read_only, get_info, 200, http_params_types::no_params)
       }, appbase::exec_queue::read_only, appbase::priority::medium_high);
    _http_plugin.add_api({
+      {"/v1/chain/qsa_rwid_preflight", api_category::chain_ro,
+       [this](string&&, string&& body, url_response_callback&& cb) {
+          try {
+             auto level = parse_params<chain::permission_level,http_params_types::params_required>(body);
+             const auto& ctl = my->db;
+             auto reason = rwid_preflight(ctl,level,rwid_dao,rwid_code_hash);
+             auto age = fc::time_point::now() - ctl.head().block_time();
+             if(age > fc::seconds(30) || age < fc::seconds(-5)) reason="stale_head";
+             cb(200,fc::mutable_variant_object("level",level)("chain_id",ctl.get_chain_id())
+                ("head_block_id",ctl.head().id())("decision",reason));
+          } catch(...) { http_plugin::handle_exception("chain","qsa_rwid_preflight",body,cb); }
+       }},
       CHAIN_RO_CALL(get_activated_protocol_features, 200, http_params_types::possible_no_params),
       CHAIN_RO_CALL_POST(get_block, fc::variant, 200, http_params_types::params_required), // _POST because get_block() returns a lambda to be executed on the http thread pool
       CHAIN_RO_CALL(get_block_info, 200, http_params_types::params_required),

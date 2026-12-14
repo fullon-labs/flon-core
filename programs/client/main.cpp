@@ -3310,14 +3310,15 @@ int main( int argc, char** argv ) {
    // Push subcommand
    auto quantum = app.add_subcommand("quantum", "Permission-bound ML-DSA-65 transactions")->require_subcommand();
    string qs_level, qs_public, qs_policy = "strict", qs_contract, qs_action, qs_data, qs_next;
-   for (string op : {"bind", "finalize", "action"}) {
+   for (string op : {"bind", "cancel", "finalize", "action"}) {
       auto cmd = quantum->add_subcommand(op, op == "bind" ? "Start legacy-authorized migration" :
+                        op == "cancel" ? "Cancel a pending migration with the original legacy permission" :
                         op == "finalize" ? "Finalize migration with both signatures" : "Sign one action; optionally rotate");
       cmd->add_option("permission", qs_level, "Exact account@permission")->required();
       if (op == "bind") {
          cmd->add_option("public_key", qs_public, "Wallet-generated base64 ML-DSA-65 public key")->required();
          cmd->add_option("--policy", qs_policy, "strict (rotate every transaction) or reuse");
-      } else {
+      } else if (op != "cancel") {
          cmd->add_option("--next-key", qs_next, "Rotate to this base64 public key");
          if (op == "action") {
             cmd->add_option("contract", qs_contract)->required();
@@ -3365,10 +3366,16 @@ int main( int argc, char** argv ) {
          }
          if (op == "bind") {
             FC_ASSERT(mode == "legacy" && (qs_policy == "reuse" || qs_policy == "strict"));
+            const auto checked=call("/v1/chain/qsa_rwid_preflight",level);
+            FC_ASSERT(checked["level"].as<permission_level>()==level && checked["chain_id"].as<chain_id_type>()==get_info().chain_id &&
+                      checked["decision"].as_string()=="clear","RWID migration refused: ${d}",("d",checked["decision"]));
             chain::qs_bind bind{level,generation,1,0,decode_key(qs_public),uint8_t(qs_policy == "reuse")};
             FC_ASSERT(call(wallet_url,wallet_func_base + "/prove_quantum_key",qs_public).as_bool(),
                       "Destination key possession not confirmed");
             tx.actions.emplace_back(vector{level},config::system_account_name,name("bindqs"),fc::raw::pack(bind));
+         } else if (op == "cancel") {
+            FC_ASSERT(mode=="transition","Only a pending migration can be cancelled");
+            tx.actions.emplace_back(vector{level},config::system_account_name,name("cancelqs"),fc::raw::pack(chain::qs_target{level,generation}));
          } else {
             FC_ASSERT(mode == (op == "finalize" ? "transition" : "quantum_only"), "Wrong migration phase");
             signer = state["current_public_key"].as_string();

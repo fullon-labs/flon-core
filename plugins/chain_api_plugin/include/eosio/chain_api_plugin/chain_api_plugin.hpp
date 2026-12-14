@@ -24,6 +24,7 @@ namespace eosio {
         void plugin_shutdown();
 
       private:
+        std::string rwid_dao, rwid_code_hash;
         unique_ptr<class chain_api_plugin_impl> my;
    };
 

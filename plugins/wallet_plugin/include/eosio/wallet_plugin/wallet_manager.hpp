@@ -18,6 +18,7 @@ class wallet_manager {
 public:
    wallet_manager();
    bool prove_quantum_key(const std::string&);
+   void set_rwid_node(const std::string& base);
    wallet_manager(const wallet_manager&) = delete;
    wallet_manager(wallet_manager&&) = delete;
    wallet_manager& operator=(const wallet_manager&) = delete;
@@ -135,6 +136,7 @@ private:
 
 private:
    using timepoint_t = std::chrono::time_point<std::chrono::system_clock>;
+   std::string rwid_node;
    std::map<std::string, std::unique_ptr<wallet_api>> wallets;
    std::chrono::seconds timeout = std::chrono::seconds::max(); ///< how long to wait before calling lock_all()
    mutable timepoint_t timeout_time = timepoint_t::max(); ///< when to call lock_all()

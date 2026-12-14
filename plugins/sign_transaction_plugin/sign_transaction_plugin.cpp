@@ -227,6 +227,9 @@ void read_write::push_transaction(const read_write::push_transaction_params& par
       } EOS_RETHROW_EXCEPTIONS(chain::packed_transaction_type_exception, "Invalid packed transaction")
 
       const signed_transaction& strx = pretty_input->get_signed_transaction();
+      for(const auto& a : strx.actions)
+         FC_ASSERT(a.account!=config::system_account_name || a.name!="bindqs"_n,
+                   "Node signer does not perform RWID migration preflight; use a configured fuwal");
       auto required_keys_set = chain.get_authorization_manager().get_required_keys( strx, my.provider_keys, fc::seconds( strx.delay_sec ));
       if (required_keys_set.size() > 0) {
          // If the transaction has required keys, we need to sign it with the private keys
