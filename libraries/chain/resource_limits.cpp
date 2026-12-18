@@ -470,6 +470,11 @@ void resource_limits_manager::verify_transaction_gas_usage( transaction_res_usag
 }
 
 void resource_limits_manager::add_ram_usage( const account_name account, int64_t ram_delta, std::optional<account_gas_trace>& gas_trace, bool is_trx_transient ) {
+   // Genesis and legacy deferred cleanup do not charge positive transaction fees.
+   add_ram_usage(account, ram_delta, gas_trace, is_trx_transient, ram_fee_policy::legacy);
+}
+
+void resource_limits_manager::add_ram_usage( const account_name account, int64_t ram_delta, std::optional<account_gas_trace>& gas_trace, bool is_trx_transient, ram_fee_policy policy ) {
    if (ram_delta == 0) {
       return;
    }
@@ -530,13 +535,16 @@ void resource_limits_manager::add_ram_usage( const account_name account, int64_t
 
          res_utils::set_account_reserved_gas(_db, acc_limits, reserved_gas, _get_deep_mind_logger(is_trx_transient));
 
-         const auto& state = _db.get<resource_limits_state_object>();
-         calc_utils::verify_add(state.total_gas_consumed, used_gas, "ram gas to total gas consumed");
-         calc_utils::verify_add(state.total_gas_value_flon, used_gas, "ram gas value to total gas value in FLON");
-         _db.modify(state, [&](resource_limits_state_object& rls) {
-            rls.total_gas_consumed += used_gas;
-            rls.total_gas_value_flon += used_gas;
-         });
+         // Activation only changes new fee accrual. Never decrease the snapshot counters.
+         if (policy == ram_fee_policy::legacy) {
+            const auto& state = _db.get<resource_limits_state_object>();
+            calc_utils::verify_add(state.total_gas_consumed, used_gas, "ram gas to total gas consumed");
+            calc_utils::verify_add(state.total_gas_value_flon, used_gas, "ram gas value to total gas value in FLON");
+            _db.modify(state, [&](resource_limits_state_object& rls) {
+               rls.total_gas_consumed += used_gas;
+               rls.total_gas_value_flon += used_gas;
+            });
+         }
 
          res_utils::verify_delta_converting(used_gas, "converting ram gas decreased delta");
          gas_trace->used_gas                 = used_gas;

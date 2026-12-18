@@ -94,6 +94,9 @@ namespace eosio { namespace chain {
          void verify_transaction_gas_usage( transaction_res_usage& res_usage, uint64_t reserved_gas, uint64_t convertible_gas);
 
          void add_ram_usage( const account_name account, int64_t ram_delta, std::optional<account_gas_trace>& gas_trace, bool is_trx_transient = false );
+         enum class ram_fee_policy { legacy, refundable };
+         void add_ram_usage( account_name account, int64_t ram_delta, std::optional<account_gas_trace>& gas_trace,
+                             bool is_trx_transient, ram_fee_policy policy );
 
          void set_account_limits( const account_name& account, uint64_t gas, bool is_unlimited, bool is_trx_transient);
 

@@ -105,6 +105,111 @@ BOOST_AUTO_TEST_SUITE(resource_limits_test)
       BOOST_REQUIRE_EQUAL(get_total_gas_value_flon(), gas_trace->used_gas);
    } FC_LOG_AND_RETHROW()
 
+   BOOST_FIXTURE_TEST_CASE(refundable_ram_preserves_fee_watermark, resource_limits_fixture) try {
+      const account_name owner(44);
+      initialize_account(owner, false);
+      constexpr uint64_t initial = 1000000000;
+      set_account_limits(owner, initial, false, false);
+      auto balance = [&]() {
+         uint64_t gas = 0;
+         bool unlimited = false;
+         get_account_limits(owner, gas, unlimited);
+         BOOST_REQUIRE(!unlimited);
+         return gas;
+      };
+      std::optional<account_gas_trace> trace;
+      auto change = [&](int64_t bytes, ram_fee_policy policy) {
+         add_ram_usage(owner, bytes, trace, false, policy);
+         BOOST_REQUIRE(trace.has_value());
+      };
+      const auto baseline = get_total_ram_usage();
+      change(1024, ram_fee_policy::legacy);
+      const auto watermark = get_total_gas_value_flon();
+      BOOST_REQUIRE_GT(watermark, 0u);
+      BOOST_CHECK_EQUAL(balance(), initial - watermark);
+      // A pre-activation allocation may be released after activation.
+      change(-1024, ram_fee_policy::refundable);
+      BOOST_CHECK_EQUAL(balance(), initial);
+      BOOST_CHECK_EQUAL(get_total_gas_value_flon(), watermark);
+      for (int i = 0; i < 3; ++i) {
+         change(1024, ram_fee_policy::refundable);
+         BOOST_CHECK_EQUAL(balance(), initial - watermark);
+         BOOST_CHECK_EQUAL(get_total_gas_consumed(), watermark);
+         BOOST_CHECK_EQUAL(get_total_gas_value_flon(), watermark);
+         change(-1024, ram_fee_policy::refundable);
+         BOOST_CHECK_EQUAL(balance(), initial);
+         BOOST_CHECK_EQUAL(get_total_ram_usage(), baseline);
+         BOOST_CHECK_EQUAL(get_account_ram_usage(owner), 0);
+      }
+      {
+         auto session = start_session();
+         change(1024, ram_fee_policy::refundable);
+         session.undo();
+      }
+      BOOST_CHECK_EQUAL(balance(), initial);
+      BOOST_CHECK_EQUAL(get_total_ram_usage(), baseline);
+      transaction_res_usage usage(owner);
+      usage.set_res_usage(100, 300);
+      add_transaction_usage(usage, trace, false);
+      const auto fees = usage.net_gas + usage.cpu_gas;
+      BOOST_REQUIRE_GT(fees, 0u);
+      BOOST_CHECK_EQUAL(get_total_gas_consumed(), watermark + fees);
+      BOOST_CHECK_EQUAL(get_total_gas_value_flon(), watermark + fees);
+   } FC_LOG_AND_RETHROW()
+
+   BOOST_AUTO_TEST_CASE(refundable_ram_feature_boundary) try {
+      tester chain(setup_policy::preactivate_feature_and_boot);
+      const auto feature = builtin_protocol_feature_t::refundable_ram_gas;
+      const auto digest = chain.control->get_protocol_feature_manager().get_builtin_digest(feature);
+      BOOST_REQUIRE(digest.has_value());
+      BOOST_CHECK_EQUAL(digest->str(), "2fbec526f12e0877ffd9c5ed852f409ce7895d99191b4ffade4060f5f0603b14");
+      BOOST_REQUIRE(!chain.control->is_builtin_activated(feature));
+      chain.preactivate_builtin_protocol_features({builtin_protocol_feature_t::gas_fee_totals});
+      chain.produce_blocks(2);
+      BOOST_REQUIRE(chain.control->is_builtin_activated(builtin_protocol_feature_t::gas_fee_totals));
+      BOOST_REQUIRE(!chain.control->is_builtin_activated(feature));
+      chain.preactivate_builtin_protocol_features({feature});
+      BOOST_CHECK(!chain.control->is_builtin_activated(feature));
+      chain.produce_blocks(2);
+      BOOST_CHECK(chain.control->is_builtin_activated(feature));
+   } FC_LOG_AND_RETHROW()
+
+   BOOST_AUTO_TEST_CASE(refundable_ram_transaction_conservation) try {
+      tester chain;
+      const auto owner = "feeaccount"_n;
+      chain.create_account(owner);
+      chain.produce_block();
+      BOOST_REQUIRE(chain.control->is_builtin_activated(builtin_protocol_feature_t::refundable_ram_gas));
+      auto& limits = chain.control->get_mutable_resource_limits_manager();
+      constexpr uint64_t initial = 1000000000;
+      limits.set_account_limits(owner, initial, false, false);
+      const auto before = limits.get_total_gas_value_flon();
+      const auto consumed = limits.get_total_gas_consumed();
+      const auto ram = limits.get_account_ram_usage(owner);
+      uint64_t fees = 0;
+      auto apply = [&](const auto& operation) {
+         signed_transaction tx;
+         tx.actions.emplace_back(std::vector<permission_level>{{owner, config::active_name}}, operation);
+         chain.set_transaction_headers(tx);
+         tx.sign(chain.get_private_key(owner, "active"), chain.control->get_chain_id());
+         auto trace = chain.push_transaction(tx);
+         BOOST_REQUIRE_EQUAL(trace->receipt->status, transaction_receipt::executed);
+         fees += trace->res_usage.cpu_gas + trace->res_usage.net_gas;
+         BOOST_CHECK_EQUAL(limits.get_total_gas_value_flon() - before, fees);
+         BOOST_CHECK_EQUAL(limits.get_total_gas_consumed() - consumed, fees);
+         chain.produce_block();
+      };
+      apply(updateauth{owner, "audit"_n, config::active_name, authority(chain.get_public_key(owner,"active"))});
+      BOOST_CHECK_GT(limits.get_account_ram_usage(owner), ram);
+      apply(deleteauth{owner, "audit"_n});
+      BOOST_CHECK_EQUAL(limits.get_account_ram_usage(owner), ram);
+      uint64_t remaining = 0;
+      bool unlimited = false;
+      limits.get_account_limits(owner, remaining, unlimited);
+      BOOST_REQUIRE_GT(fees, 0u);
+      BOOST_CHECK_EQUAL(initial - remaining, fees);
+   } FC_LOG_AND_RETHROW()
+
    BOOST_FIXTURE_TEST_CASE(trx_usage_test, resource_limits_fixture) try {
 
       auto& db = this->db();

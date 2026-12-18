@@ -45,6 +45,7 @@ enum class builtin_protocol_feature_t : uint32_t {
    producer_slot_stats = 102,
    gas_fee_totals = 103,
    producer_slot_stats_v2 = 104,
+   refundable_ram_gas = 105,
    reserved_private_fork_protocol_features = 500000,
 };
 

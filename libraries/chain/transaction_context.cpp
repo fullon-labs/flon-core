@@ -423,9 +423,12 @@ namespace eosio::chain {
       auto& rl = control.get_mutable_resource_limits_manager();
       flat_set<account_gas_trace> gas_traces;
       gas_traces.reserve(ram_deltas.size() + 1);
+      using ram_policy = resource_limits::resource_limits_manager::ram_fee_policy;
+      const auto policy = !ram_deltas.empty() && control.is_builtin_activated(builtin_protocol_feature_t::refundable_ram_gas)
+         ? ram_policy::refundable : ram_policy::legacy;
       for( auto a : ram_deltas ) {
          std::optional<account_gas_trace> gas_trace;
-         rl.add_ram_usage(a.first, a.second, gas_trace);
+         rl.add_ram_usage(a.first, a.second, gas_trace, false, policy);
          if (gas_trace) {
             gas_traces.emplace(std::move(*gas_trace));
          }

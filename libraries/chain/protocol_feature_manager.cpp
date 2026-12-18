@@ -435,6 +435,17 @@ Enables new `get_producer_slot_stats_v2` intrinsic which accepts the last accoun
 */
             {builtin_protocol_feature_t::producer_slot_stats}
          } )
+         (  builtin_protocol_feature_t::refundable_ram_gas, builtin_protocol_feature_spec {
+            "REFUNDABLE_RAM_GAS",
+            fc::variant("f1f58c34159a2982cc88ddadc01182abe16e55d855cf62dc069e7b4916be2311").as<digest_type>(),
+            // SHA256 of the description including the final newline.
+/*
+Builtin protocol feature: REFUNDABLE_RAM_GAS
+
+Exclude refundable RAM deposits from cumulative Gas fee totals without changing account debits, refunds or historical totals.
+*/
+            {builtin_protocol_feature_t::gas_fee_totals}
+         } )
    ;
 
 
