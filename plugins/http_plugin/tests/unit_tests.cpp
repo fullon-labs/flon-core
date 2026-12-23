@@ -696,6 +696,42 @@ BOOST_AUTO_TEST_CASE(unix_socket_rejects_untrusted_parent) {
 }
 
 
+#ifdef __linux__
+BOOST_AUTO_TEST_CASE(unix_socket_group_policy) {
+   fc::temp_directory dir;
+   const auto parent = dir.path() / "shared";
+   const auto path = parent / "interop.sock";
+   const auto gid = ::getegid() == 0 ? 976u : static_cast<uint32_t>(::getegid());
+   std::filesystem::create_directory(parent);
+   BOOST_REQUIRE_EQUAL(::chown(parent.c_str(), static_cast<uid_t>(-1), gid), 0);
+   auto logger = fc::logger::get();
+   auto bind_socket = [&](net::io_context& ioc, uint32_t group) {
+      fc::create_listener<boost::asio::local::stream_protocol>(
+         ioc, logger, boost::posix_time::milliseconds(100), path.string(), "", [](auto&&) {}, group);
+   };
+   net::io_context rejected;
+   for (auto mode : {0700, 0750, 0730, 0711}) {
+      BOOST_REQUIRE_EQUAL(::chmod(parent.c_str(), mode), 0);
+      BOOST_CHECK_THROW(bind_socket(rejected, gid), std::system_error);
+   }
+   BOOST_REQUIRE_EQUAL(::chmod(parent.c_str(), 0710), 0);
+   BOOST_CHECK_THROW(bind_socket(rejected, gid + 1), std::system_error);
+   BOOST_CHECK_THROW(bind_socket(rejected, 0), std::system_error);
+   std::filesystem::create_symlink(parent / "missing", path);
+   BOOST_CHECK_THROW(bind_socket(rejected, gid), std::system_error);
+   BOOST_REQUIRE(std::filesystem::remove(path));
+   for (int attempt = 0; attempt < 2; ++attempt) {
+      net::io_context ioc;
+      bind_socket(ioc, gid);
+      struct stat st {};
+      BOOST_REQUIRE_EQUAL(::stat(path.c_str(), &st), 0);
+      BOOST_CHECK(S_ISSOCK(st.st_mode));
+      BOOST_CHECK_EQUAL(st.st_gid, gid);
+      BOOST_CHECK_EQUAL(st.st_mode & 0777, 0660);
+   }
+}
+#endif
+
 bool on_loopback(std::initializer_list<const char*> args){
    appbase::scoped_app app;
    BOOST_REQUIRE(app->initialize<http_plugin>(args.size(), const_cast<char**>(args.begin())));

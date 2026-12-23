@@ -13,6 +13,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 
 #include <memory>
+#include <charconv>
 #include <regex>
 
 namespace eosio {
@@ -140,6 +141,8 @@ namespace eosio {
          std::shared_ptr<http_plugin_state> plugin_state{new http_plugin_state(logger())};
          std::atomic<bool> listening;
          bool allow_insecure_management_api = false;
+         std::string shared_socket_path;
+         std::optional<uint32_t> shared_socket_gid;
 
 
          /**
@@ -300,7 +303,8 @@ namespace eosio {
             };
 
             fc::create_listener<Protocol>(plugin_state->thread_pool.get_executor(), logger(), accept_timeout, address,
-                                          extra_listening_log_info, create_session);
+                                          extra_listening_log_info, create_session,
+                                          address == shared_socket_path ? shared_socket_gid : std::nullopt);
          }
 
          void create_beast_server(const std::string& address, api_category_set categories) {
@@ -365,6 +369,8 @@ namespace eosio {
 
       if (current_http_plugin_defaults.support_categories) {
          cfg.add_options()
+            ("http-unix-socket-group", bpo::value<string>(),
+             "Linux only: GID,/absolute/path for one chain_rw socket in a node-owned 0710 directory.")
             ("http-category-address", bpo::value<std::vector<string>>(), 
              "The local IP and port to listen for incoming http category connections."
              "  Syntax: category,address\n"
@@ -570,6 +576,24 @@ namespace eosio {
                }
                my->categories_by_address[address].insert(category);
             }
+         }
+         if (options.count("http-unix-socket-group")) {
+            const auto spec = options.at("http-unix-socket-group").as<string>();
+            const auto comma = spec.find(',');
+            EOS_ASSERT(comma != string::npos, chain::plugin_config_exception,
+                       "expected http-unix-socket-group=GID,/absolute/path");
+            uint32_t gid = 0;
+            const auto result = std::from_chars(spec.data(), spec.data() + comma, gid);
+            const auto path = spec.substr(comma + 1);
+            const auto it = my->categories_by_address.find(path);
+            EOS_ASSERT(result.ec == std::errc{} && result.ptr == spec.data() + comma &&
+                       gid > 0 && gid < UINT32_MAX && std::filesystem::path(path).is_absolute() &&
+                       std::filesystem::path(path).lexically_normal().string() == path &&
+                       it != my->categories_by_address.end() && it->second == api_category_set(api_category::chain_rw),
+                       chain::plugin_config_exception,
+                       "http-unix-socket-group requires a valid nonzero GID and an absolute chain_rw-only socket");
+            my->shared_socket_path = path;
+            my->shared_socket_gid = gid;
          }
          my->plugin_state->server_header = current_http_plugin_defaults.server_header;
 

@@ -7,6 +7,11 @@
 #include <boost/asio/local/stream_protocol.hpp>
 #include <cerrno>
 #include <filesystem>
+#include <optional>
+#include <cstdint>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 #include <system_error>
 
 #ifndef _WIN32
@@ -150,7 +155,7 @@ struct listener : listener_base<Protocol>, std::enable_shared_from_this<listener
 /// fc::listener objects. If port is not specified or none of the resolved address can be listened, an std::system_error
 /// with std::errc::bad_address error code will be thrown.
 ///
-/// For Unix sockets, the parent directory must be private to the node user. The
+/// For Unix sockets, the parent must be private unless a specific trusted group is configured. The
 /// full normalized path is used so listener creation never changes the
 /// process-wide current working directory.
 ///
@@ -162,7 +167,7 @@ struct listener : listener_base<Protocol>, std::enable_shared_from_this<listener
 template <typename Protocol, typename Executor, typename CreateSession>
 void create_listener(Executor& executor, logger& logger, boost::posix_time::time_duration accept_timeout,
                      const std::string& address, const std::string& extra_listening_log_info,
-                     const CreateSession& create_session) {
+                     const CreateSession& create_session, std::optional<uint32_t> socket_gid = std::nullopt) {
    using tcp = boost::asio::ip::tcp;
    if constexpr (std::is_same_v<Protocol, tcp>) {
       auto [host, port] = split_host_port(address);
@@ -231,6 +236,9 @@ void create_listener(Executor& executor, logger& logger, boost::posix_time::time
       namespace fs       = std::filesystem;
       fs::path requested_path = fs::absolute(address).lexically_normal();
       const fs::path requested_parent = requested_path.parent_path();
+      if (socket_gid && (!fs::exists(requested_parent) || fs::canonical(requested_parent) != requested_parent))
+         throw std::system_error(std::make_error_code(std::errc::permission_denied),
+                                 "shared socket requires a pre-created canonical directory");
       if (!fs::exists(requested_parent)) {
 #ifndef _WIN32
          // Create the socket directory with its final mode. create_directories
@@ -256,14 +264,28 @@ void create_listener(Executor& executor, logger& logger, boost::posix_time::time
          throw std::system_error(stat_errno, std::generic_category(),
                                  "unable to inspect Unix socket directory " + private_parent.string());
       }
-      if (!S_ISDIR(parent_stat.st_mode) || parent_stat.st_uid != ::geteuid() ||
-          (parent_stat.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
-         fc_elog(logger,
-                 "Refusing Unix socket ${addr}: parent directory ${parent} must be owned by the node user and inaccessible to group or others",
-                 ("addr", sock_path.string())("parent", private_parent.string()));
-         throw std::system_error(std::make_error_code(std::errc::permission_denied));
-      }
+      bool trusted = (parent_stat.st_mode & (S_IRWXG | S_IRWXO)) == 0;
+      if (socket_gid) {
+#ifdef __linux__
+         // The mode's group bits can represent an ACL mask. Reject named users
+         // and inherited ACLs rather than inadvertently granting extra access.
+         const auto no_acl = [&](const char* name) {
+            return ::getxattr(private_parent.c_str(), name, nullptr, 0) < 0 &&
+                   (errno == ENODATA || errno == ENOTSUP);
+         };
+         trusted = *socket_gid != 0 && *socket_gid != UINT32_MAX &&
+                   parent_stat.st_gid == *socket_gid && (parent_stat.st_mode & 07777) == 0710 &&
+                   no_acl("system.posix_acl_access") && no_acl("system.posix_acl_default");
 #else
+         trusted = false;
+#endif
+      }
+      if (!S_ISDIR(parent_stat.st_mode) || parent_stat.st_uid != ::geteuid() || !trusted)
+         throw std::system_error(std::make_error_code(std::errc::permission_denied),
+                                 "unsafe Unix socket directory " + private_parent.string());
+#else
+      if (socket_gid)
+         throw std::system_error(std::make_error_code(std::errc::operation_not_supported));
       const auto parent_permissions = fs::status(private_parent).permissions();
       const auto unsafe_permissions = fs::perms::group_all | fs::perms::others_all;
       if ((parent_permissions & unsafe_permissions) != fs::perms::none) {
@@ -280,6 +302,9 @@ void create_listener(Executor& executor, logger& logger, boost::posix_time::time
       stream_protocol::endpoint endpoint{ sock_path.string() };
 
       boost::system::error_code ec;
+      if (socket_gid && fs::symlink_status(sock_path).type() != fs::file_type::not_found &&
+          !fs::is_socket(fs::symlink_status(sock_path)))
+         throw std::system_error(std::make_error_code(std::errc::file_exists), sock_path.string());
       stream_protocol::socket   test_socket(executor);
       test_socket.connect(endpoint, ec);
 
@@ -301,6 +326,13 @@ void create_listener(Executor& executor, logger& logger, boost::posix_time::time
       fs::permissions(sock_path,
                       fs::perms::owner_read | fs::perms::owner_write,
                       fs::perm_options::replace);
+#ifdef __linux__
+      if (socket_gid) {
+         if (::chown(sock_path.c_str(), static_cast<uid_t>(-1), *socket_gid) != 0 ||
+             ::chmod(sock_path.c_str(), 0660) != 0)
+            throw std::system_error(errno, std::generic_category(), "unable to share Unix socket");
+      }
+#endif
       listener->log_listening(endpoint, address);
       listener->do_accept();
    }

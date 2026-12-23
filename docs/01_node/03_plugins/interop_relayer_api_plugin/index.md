@@ -203,3 +203,18 @@ curl --fail-with-body -sS --unix-socket /run/fullon/interop.sock \
 覆盖去重、争用、超时释放和迟到回调隔离。需要在测试节点验证钱包绑定与执行时，
 使用 [RPC smoke 脚本](../../../../plugins/interop_relayer_api_plugin/interop_rpc_smoke.py)。
 输入格式和签名适配器见 [插件 README](../../../../plugins/interop_relayer_api_plugin/README.md)。
+
+### Linux 上由 Nginx 直连提交接口
+
+默认 Unix 套接字仍为节点用户私有。若需让可信反向代理直连，先建立专用目录，属主为节点进程用户，属组为代理进程组，权限严格为 `0710`。目录不得有扩展访问 ACL 或默认 ACL。使用可信的父路径，容器内外的数值 GID 必须一致。以下 GID 仅作示例。
+
+```ini
+http-server-address = http-category-address
+http-category-address = chain_rw,/run/funod-interop/interop.sock
+http-unix-socket-group = 976,/run/funod-interop/interop.sock
+interop-submit-tcp = false
+```
+
+保留原有其他监听。仅可指定一个绝对路径，且该监听仅允许绑定 `chain_rw`。节点每次启动都会以指定组和 `0660` 权限创建套接字。组成员可访问该监听上的所有链写入接口，应限制组成员，Nginx 仅精确转发 `/v1/interop/submit` 并保留限流。其他接口继续使用原有监听。
+
+回退旧版前移除新增选项，恢复原来的私有目录和监听地址，再启动旧版节点。
