@@ -132,7 +132,7 @@ route_config load_routes(const std::filesystem::path& path) {
       const bool has_prefix = obj.contains("account_prefix");
       const bool has_preference = obj.contains("allow_preferred_account");
       EOS_ASSERT(obj.size() == 4u + has_prefix + has_preference && source != name{} && source.to_string() == entry.key() &&
-                 (kind == "secp"_n || kind == "ed"_n || kind == "rsa"_n) && !signing.empty() && signing.size() <= 64 &&
+                 (kind == "secp"_n || kind == "ed"_n || kind == "rsa"_n || kind == "schnorr"_n) && !signing.empty() && signing.size() <= 64 &&
                  std::none_of(result.begin(), result.end(), [&](const auto& r) { return r.source == source; }),
                  plugin_config_exception, "Invalid or duplicate interop source: ${source}", ("source", entry.key()));
       auto bind = load_operation(obj["bind"], "bind");

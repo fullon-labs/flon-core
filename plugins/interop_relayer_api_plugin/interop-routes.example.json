@@ -112,6 +112,23 @@
         ]
       }
     },
+    "taproot": {
+      "account_prefix": "btc",
+      "signature_type": "schnorr",
+      "wallet_signing": "bitcoin_bip322_simple",
+      "bind": {
+        "action": "bindtaproot",
+        "address_field": "address",
+        "signature_field": "signature",
+        "wallet_fields": []
+      },
+      "execute": {
+        "action": "pushtaproot",
+        "address_field": "address",
+        "signature_field": "signature",
+        "wallet_fields": []
+      }
+    },
     "btc": {
       "account_prefix": "btc",
       "signature_type": "secp",
