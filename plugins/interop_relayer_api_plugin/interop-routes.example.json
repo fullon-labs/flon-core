@@ -130,6 +130,7 @@
       }
     },
     "btc": {
+      "allowed_networks": ["mainnet"],
       "account_prefix": "btc",
       "signature_type": "secp",
       "wallet_signing": "bitcoin_signed_message",

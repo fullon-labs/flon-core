@@ -131,11 +131,33 @@ Include the echoed
 `preferred_account` when submitting. Binding verifies the wallet signature
 for the selected FullOn account. It does not check Armonia account ownership.
 
+The optional `btc.allowed_networks` array defaults to `["mainnet"]`. On the
+FullOn public testnet, use `["mainnet", "regtest"]` to also accept
+`bcrt1q` P2WPKH. Mainnet accepts addresses starting with `1`, `3` or
+`bc1q`. Bitcoin testnet addresses are unsupported. Empty arrays, duplicates,
+unknown networks and use on other routes fail startup. Taproot uses its
+own route. Both prepare and submit check network and format. The contract
+still verifies key binding, checksums and Regtest eligibility.
+Upgrade the relayer before adding this option. Version 0.9.11 rejects it.
+Remove the option before rolling back to that version.
+
 Automatically allocated names have 12 characters. Set the optional
 `account_prefix` on each route to 1–11 characters from `1-5` and `a-z`.
 Routes without this field, including built-in routes, use `i`. The example sets
 `arm` for Armonia, `spk` for Spark, `btc` for Bitcoin, `eth` for Ethereum,
 `bas` for Base, `arb` for Arbitrum, `sol` for Solana, `trx` for Tron.
+
+The relayer lowercases the naming material, keeps `a-z1-5`, and tries
+successive windows from left to right until an account name is available.
+EVM naming skips `0x`, and TRON naming skips the leading `T`. Bitcoin
+naming uses the address payload, and Taproot
+derives the naming payload from its canonical output key. On routes that
+allow a preferred name, a supplied name also supplies the fallback material.
+When windows are unavailable, the relayer keeps up to five source characters
+and appends a suffix derived from the complete external identity.
+Submit checks the selected name again. If the candidate has changed, prepare
+and sign a new request.
+
 
 ## Submit
 

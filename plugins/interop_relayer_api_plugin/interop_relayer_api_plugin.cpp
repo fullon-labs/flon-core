@@ -1,3 +1,4 @@
+#include "bitcoin_network.hpp"
 #include "preferred_account.hpp"
 #include "pending_submissions.hpp"
 #include <eosio/chain_plugin/chain_plugin.hpp>
@@ -53,6 +54,7 @@ struct route {
    std::optional<operation_route> execute;
    std::string account_prefix = "i";
    bool allow_preferred_account = false;
+   interop::bitcoin_networks allowed_networks{"mainnet"};
 };
 
 const std::vector<route> default_routes = {
@@ -131,7 +133,8 @@ route_config load_routes(const std::filesystem::path& path) {
       auto signing = obj["wallet_signing"].get_string();
       const bool has_prefix = obj.contains("account_prefix");
       const bool has_preference = obj.contains("allow_preferred_account");
-      EOS_ASSERT(obj.size() == 4u + has_prefix + has_preference && source != name{} && source.to_string() == entry.key() &&
+      const bool has_networks = obj.contains("allowed_networks");
+      EOS_ASSERT(obj.size() == 4u + has_prefix + has_preference + has_networks && source != name{} && source.to_string() == entry.key() &&
                  (kind == "secp"_n || kind == "ed"_n || kind == "rsa"_n || kind == "schnorr"_n) && !signing.empty() && signing.size() <= 64 &&
                  std::none_of(result.begin(), result.end(), [&](const auto& r) { return r.source == source; }),
                  plugin_config_exception, "Invalid or duplicate interop source: ${source}", ("source", entry.key()));
@@ -142,6 +145,17 @@ route_config load_routes(const std::filesystem::path& path) {
       EOS_ASSERT(actions.insert(bind.action).second && (!execute || actions.insert(execute->action).second),
                  plugin_config_exception, "Interop actions cannot be shared by multiple routes");
       route configured_route{source, kind, std::move(signing), std::move(bind), std::move(execute)};
+      if (has_networks) {
+         const auto& list = obj["allowed_networks"];
+         EOS_ASSERT(source == "btc"_n && list.is_array() && !list.get_array().empty(),
+                    plugin_config_exception, "allowed_networks requires a nonempty array on btc only");
+         configured_route.allowed_networks.clear();
+         for (const auto& network : list.get_array()) {
+            EOS_ASSERT(network.is_string(), plugin_config_exception, "Expected a Bitcoin network name");
+            const bool added = interop::add_bitcoin_network(configured_route.allowed_networks, network.get_string());
+            EOS_ASSERT(added, plugin_config_exception, "Invalid or duplicate Bitcoin network, expected mainnet or regtest");
+         }
+      }
       if (has_prefix) {
          const auto& prefix = obj["account_prefix"];
          EOS_ASSERT(prefix.is_string() && interop::valid_account_prefix(prefix.get_string()),
@@ -214,8 +228,11 @@ request_route select_route(const std::vector<route>& routes, const fc::variant_o
    const auto address = request["address"].get_string();
    EOS_ASSERT(!address.empty() && address.size() <= 128, invalid_http_request, "Invalid external address length");
    for (const auto& entry : routes) {
-      if (entry.source == source && (bind || entry.execute.has_value()))
+      if (entry.source == source && (bind || entry.execute.has_value())) {
+         EOS_ASSERT(source != "btc"_n || interop::allows_bitcoin_address(entry.allowed_networks, address),
+                    invalid_http_request, "Unsupported Bitcoin address format or network for this route");
          return {entry, bind, address};
+      }
    }
    EOS_THROW(invalid_http_request, "Unsupported interop route");
 }
@@ -694,17 +711,26 @@ private:
    }
 
    chain::name assign_account(const proxy_config& cfg, const route& selected, const std::string& address,
-                              uint32_t expires, const std::string& preferred) const {
+                              const std::string& preferred) const {
       // Only freely creatable top-level names are eligible. Premium names and
       // names belonging to another namespace fall back without an auction.
       const auto desired = eosio::interop::available_preferred_account(preferred,
          [&](const std::string& value) { return account_exists(chain::name(value)); });
       if (desired) return chain::name(*desired);
+      const auto& prefix = selected.account_prefix;
+      const auto source = selected.source.to_string();
+      const auto raw = preferred.empty() ? interop::address_name_material(source, address) : preferred.substr(0, 128);
+      const auto material = interop::account_name_material(raw);
+      const auto window = interop::available_account_window(prefix, material,
+         [&](const std::string& value) { return account_exists(chain::name(value)); });
+      if (window) return chain::name(*window);
+
       constexpr auto alphabet = interop::account_name_alphabet;
+      const auto keep = std::min<size_t>(5, interop::account_name_length - prefix.size() - 1);
       for (uint8_t attempt = 0; attempt < 8; ++attempt) {
-         const auto seed = fc::raw::pack(std::make_tuple(cfg.chain_id, proxy, address, expires, attempt));
+         const auto seed = fc::raw::pack(std::make_tuple(cfg.chain_id, proxy, selected.source, address, attempt));
          const auto hash = fc::sha256::hash(seed.data(), seed.size());
-         std::string candidate = selected.account_prefix;
+         auto candidate = prefix + material.substr(0, keep);
          for (size_t i = 0; candidate.size() < interop::account_name_length; ++i)
             candidate += alphabet[static_cast<unsigned char>(hash.data()[i]) % alphabet.size()];
          const chain::name account(candidate);
@@ -753,7 +779,7 @@ private:
       validate_binding_readiness(api, deadline, cfg, r);
       const uint32_t expires = fc::time_point_sec(fc::time_point::now()).sec_since_epoch() + signing_lifetime;
       const auto preferred = preferred_account_from(r, request);
-      const auto account = r.bind ? assign_account(cfg, r.selected, r.address, expires, preferred) : existing->account;
+      const auto account = r.bind ? assign_account(cfg, r.selected, r.address, preferred) : existing->account;
       const auto id = r.bind ? digest_type{} : existing->id;
       const auto nonce = r.bind ? uint64_t{0} : existing->nonce;
       const auto txns = r.bind ? std::vector<interop_action>{} : actions_from(request, deadline, &api);
@@ -799,7 +825,7 @@ private:
           ("expires_at", expires)(operation.signature_field, parse_input([&] { return std::string(request["signature"].get_string()); }));
       if (r.bind) {
          const auto preferred = preferred_account_from(r, request);
-         if (account != assign_account(cfg, r.selected, r.address, static_cast<uint32_t>(expires), preferred))
+         if (account != assign_account(cfg, r.selected, r.address, preferred))
             throw request_error{409, "assigned_account_changed", "Assigned account changed or is unavailable; prepare again"};
          args("account", account);
       } else {
