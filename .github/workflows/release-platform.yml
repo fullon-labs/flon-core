@@ -116,6 +116,7 @@ jobs:
           cmake --build build-release-core --target package --parallel 4
 
       - name: Configure history build
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -129,6 +130,7 @@ jobs:
             -DFLON_BUILD_CLIENT_TOOLS=OFF
 
       - name: Build history node archive
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -143,14 +145,16 @@ jobs:
           mkdir -p release-assets
           cp build-release-core/packages/*.tar.gz release-assets/
           cp build-release-core/packages/*.zip release-assets/
-          cp build-release-history/packages/*.tar.gz release-assets/
-          cp build-release-history/packages/*.zip release-assets/
+          archive_count=2
           if [[ "$RUNNER_OS" == Linux ]]; then
+            archive_count=3
+            cp build-release-history/packages/*.tar.gz release-assets/
+            cp build-release-history/packages/*.zip release-assets/
             cp build-release-core/*.deb release-assets/
           fi
 
-          test "$(find release-assets -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')" -eq 3
-          test "$(find release-assets -maxdepth 1 -type f -name '*.zip' | wc -l | tr -d ' ')" -eq 3
+          test "$(find release-assets -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')" -eq "$archive_count"
+          test "$(find release-assets -maxdepth 1 -type f -name '*.zip' | wc -l | tr -d ' ')" -eq "$archive_count"
           if [[ "$RUNNER_OS" == Linux ]]; then
             test "$(find release-assets -maxdepth 1 -type f -name '*.deb' | wc -l | tr -d ' ')" -ge 3
           fi
