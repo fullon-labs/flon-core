@@ -39,6 +39,8 @@ jobs:
           test "$(git config --file .gitmodules --get-regexp path | wc -l | tr -d ' ')" -gt 0
           git submodule sync --recursive
           git config --file .gitmodules --get-regexp path | awk '{print $2}' | while IFS= read -r submodule; do
+            # Both release configurations disable BUILD_TESTS. Skip the private test fixture.
+            [[ "$submodule" != unittests/system_contracts ]] || continue
             git submodule update --init --recursive -- "$submodule"
           done
 
